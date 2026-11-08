@@ -44,7 +44,7 @@ pub struct Usage {
 }
 
 /// The controller's view: traffic summed across every node, plus enforcement
-/// decisions. This is what quota checks run against.
+/// decisions. Quota checks and everything user-facing read this, never a node's lifetime `Usage`.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
     /// Bytes spent in the current billing period, per user, across all nodes.

@@ -3,6 +3,7 @@ use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Ut
 use crate::config::Quota;
 
 impl Quota {
+    /// A fixed offset, never the host's local time: periods must not move with the machine.
     pub(crate) fn tz(&self) -> FixedOffset {
         FixedOffset::east_opt(self.reset_utc_offset_hours * 3600)
             .unwrap_or_else(|| FixedOffset::east_opt(0).expect("utc is a valid offset"))

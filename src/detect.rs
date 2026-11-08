@@ -40,6 +40,7 @@ impl Format {
     }
 }
 
+/// First match wins: more specific clients go first (clash-meta before clash).
 const RULES: &[(&str, Format)] = &[
     (
         r"^([Cc]lash[\-\.]?[Vv]erge|[Cc]lash[\-\.]?[Mm]eta|[Ff][Ll][Cc]lash|[Mm]ihomo|[Ss]tash)",

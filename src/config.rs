@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use serde::Deserialize;
 
+/// The contract with the operator's flake: a changed field breaks it, so new ones are `#[serde(default)]`.
 #[derive(Clone, Deserialize)]
 pub struct Config {
     pub support_url: String,
