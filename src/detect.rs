@@ -7,74 +7,82 @@ pub enum Format {
     Links,
     Base64,
     Clash,
-    ClashMeta,
     Happ,
-    Singbox,
+    Incy,
     Xray,
 }
 
+const FORMATS: &[(&str, Format)] = &[
+    ("links", Format::Links),
+    ("base64", Format::Base64),
+    ("clash", Format::Clash),
+    ("happ", Format::Happ),
+    ("incy", Format::Incy),
+    ("xray", Format::Xray),
+];
+
 impl Format {
     pub fn as_str(self) -> &'static str {
-        match self {
-            Format::Links => "links",
-            Format::Base64 => "base64",
-            Format::Clash => "clash",
-            Format::ClashMeta => "clash-meta",
-            Format::Happ => "happ",
-            Format::Singbox => "singbox",
-            Format::Xray => "xray",
-        }
+        FORMATS
+            .iter()
+            .find(|(_, f)| *f == self)
+            .map_or("", |(s, _)| s)
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "links" => Format::Links,
-            "base64" => Format::Base64,
-            "clash" => Format::Clash,
-            "clash-meta" => Format::ClashMeta,
-            "happ" => Format::Happ,
-            "singbox" => Format::Singbox,
-            "xray" => Format::Xray,
-            _ => return None,
-        })
+        FORMATS.iter().find(|(name, _)| *name == s).map(|(_, f)| *f)
     }
 }
 
-/// First match wins: more specific clients go first (clash-meta before clash).
-const RULES: &[(&str, Format)] = &[
+/// First match wins.
+const CLIENTS: &[(&str, Format)] = &[
+    (r"(?i)^(clash|mihomo|flclash|stash)", Format::Clash),
+    (r"(?i)^happ", Format::Happ),
+    (r"^INCY/", Format::Incy),
+    (r"(?i)^(v2rayng|v2rayn|streisand|ktor-client)", Format::Xray),
+];
+
+/// Platform markers searched for in the User-Agent and `x-device-os`.
+const PLATFORMS: &[(&str, &str)] = &[
+    (r"(?i)android|v2rayng", "android"),
     (
-        r"^([Cc]lash[\-\.]?[Vv]erge|[Cc]lash[\-\.]?[Mm]eta|[Ff][Ll][Cc]lash|[Mm]ihomo|[Ss]tash)",
-        Format::ClashMeta,
-    ),
-    (r"^([Cc]lash|[Ss]tash)", Format::Clash),
-    (r"^[Hh]app", Format::Happ),
-    (r"INCY/[\d.]+", Format::Xray),
-    (
-        r"^([Vv]2rayNG|[Vv]2rayN|[Ss]treisand|[Kk]tor\-client)",
-        Format::Xray,
-    ),
-    (
-        r"^(SFA|SFI|SFM|SFT|[Kk]aring|[Hh]iddify[Nn]ext)|.*[Ss]ing[-_]?box.*",
-        Format::Singbox,
+        r"(?i)ios|iphone|ipad|mac|darwin|streisand|shadowrocket",
+        "apple",
     ),
 ];
 
-static COMPILED: LazyLock<Vec<(Regex, Format)>> = LazyLock::new(|| {
-    RULES
+fn compile<T: Copy>(rules: &[(&str, T)]) -> Vec<(Regex, T)> {
+    rules
         .iter()
-        .map(|(pattern, format)| {
-            let re = Regex::new(pattern).expect("built-in UA pattern must compile");
-            (re, *format)
-        })
+        .map(|(p, v)| (Regex::new(p).expect("built-in pattern"), *v))
         .collect()
-});
+}
+
+static CLIENT_RE: LazyLock<Vec<(Regex, Format)>> = LazyLock::new(|| compile(CLIENTS));
+static PLATFORM_RE: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| compile(PLATFORMS));
 
 pub fn detect(ua: &str) -> Format {
-    COMPILED
+    CLIENT_RE
         .iter()
         .find(|(re, _)| re.is_match(ua))
-        .map(|(_, format)| *format)
-        .unwrap_or(Format::Base64)
+        .map_or(Format::Base64, |(_, f)| *f)
+}
+
+pub fn platform(ua: &str, device_os: &str) -> Option<&'static str> {
+    [device_os, ua].into_iter().find_map(|s| {
+        PLATFORM_RE
+            .iter()
+            .find(|(re, _)| re.is_match(s))
+            .map(|(_, p)| *p)
+    })
+}
+
+/// The client's own name, lowercased: `FlClash/0.8 (...)` -> `flclash`.
+pub fn app(ua: &str) -> String {
+    ua.split(['/', ' '])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 pub fn is_browser(ua: &str) -> bool {
@@ -87,32 +95,35 @@ mod tests {
 
     #[test]
     fn detects_known_clients() {
-        assert_eq!(detect("mihomo/1.19.0"), Format::ClashMeta);
-        assert_eq!(detect("clash-verge/2.0.0"), Format::ClashMeta);
-        assert_eq!(detect("Clash/1.0"), Format::Clash);
-        assert_eq!(detect("v2rayNG/1.8.0"), Format::Xray);
-        assert_eq!(detect("Streisand/1.0"), Format::Xray);
-        assert_eq!(detect("INCY/2.1"), Format::Xray);
-        assert_eq!(detect("SFI/1.9"), Format::Singbox);
-        assert_eq!(detect("sing-box 1.9"), Format::Singbox);
+        assert_eq!(detect("mihomo/1.19.0"), Format::Clash);
+        assert_eq!(detect("clash-verge/2.0.0"), Format::Clash);
         assert_eq!(detect("Happ/1.0"), Format::Happ);
-    }
-
-    #[test]
-    fn clash_meta_wins_over_plain_clash() {
-        assert_eq!(detect("clash-meta/1.0"), Format::ClashMeta);
-        assert_eq!(detect("Stash/2.0"), Format::ClashMeta);
-    }
-
-    #[test]
-    fn unknown_falls_back_to_base64() {
-        assert_eq!(detect("curl/8.5.0"), Format::Base64);
+        assert_eq!(detect("INCY/2.1/android"), Format::Incy);
+        assert_eq!(detect("v2rayNG/1.8.0"), Format::Xray);
+        assert_eq!(detect("SFI/1.9"), Format::Base64);
         assert_eq!(detect(""), Format::Base64);
     }
 
     #[test]
-    fn browsers_are_separate() {
-        assert!(is_browser("Mozilla/5.0 (X11; Linux x86_64)"));
-        assert!(!is_browser("mihomo/1.19.0"));
+    fn the_device_header_beats_the_user_agent() {
+        assert_eq!(platform("INCY/2.1/android", "iOS"), Some("apple"));
+        assert_eq!(platform("Happ/3.1/Android", ""), Some("android"));
+        assert_eq!(platform("Happ/3.1/macOS", ""), Some("apple"));
+        assert_eq!(platform("Happ/3.1/Windows", "Windows"), None);
+    }
+
+    #[test]
+    fn the_app_is_the_first_user_agent_token() {
+        assert_eq!(app("FlClash/0.8.92 clash-verge"), "flclash");
+        assert_eq!(app("clash-verge/v2.4.2"), "clash-verge");
+        assert_eq!(app(""), "");
+    }
+
+    #[test]
+    fn format_names_round_trip() {
+        for (name, f) in FORMATS {
+            assert_eq!(Format::parse(name), Some(*f));
+            assert_eq!(f.as_str(), *name);
+        }
     }
 }

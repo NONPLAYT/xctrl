@@ -12,23 +12,15 @@ pub fn client() -> Result<Client> {
     Ok(Client::builder().timeout(Duration::from_secs(10)).build()?)
 }
 
-/// Candidate agent URLs for a node.
-///
-/// A node with an explicit `api` is the one running on this very host and is
-/// reached directly. The rest go over TLS under `api_path`, because a node's
-/// vhost root belongs to its cover site: port 443 hits nginx, and 8443 is the
-/// reality inbound, which forwards handshakes it does not recognise to that
-/// same nginx — so the API survives 443 being blocked.
-fn urls(node: &Node, api_path: &str, path: &str) -> Vec<String> {
+/// The local node directly, the rest under `api_path` on their cover vhost.
+fn url(node: &Node, api_path: &str, path: &str) -> String {
     match &node.api {
-        Some(base) => vec![format!("{}{path}", base.trim_end_matches('/'))],
-        None => {
-            let prefix = api_path.trim_end_matches('/');
-            vec![
-                format!("https://{}:443{prefix}{path}", node.fqdn),
-                format!("https://{}:8443{prefix}{path}", node.fqdn),
-            ]
-        }
+        Some(base) => format!("{}{path}", base.trim_end_matches('/')),
+        None => format!(
+            "https://{}{}{path}",
+            node.fqdn,
+            api_path.trim_end_matches('/')
+        ),
     }
 }
 
@@ -40,25 +32,17 @@ pub async fn request(
     path: &str,
     body: Option<String>,
 ) -> Result<Response> {
-    let mut last = None;
-    for url in urls(node, &cfg.api_path, path) {
-        let mut req = client.request(method.clone(), &url).bearer_auth(&cfg.token);
-        if let Some(b) = &body {
-            req = req
-                .body(b.clone())
-                .header("content-type", "application/json");
-        }
-        match req.send().await {
-            Ok(r) => return Ok(r),
-            Err(e) => last = Some(e),
-        }
+    let mut req = client
+        .request(method, url(node, &cfg.api_path, path))
+        .bearer_auth(&cfg.token);
+    if let Some(b) = body {
+        req = req.body(b).header("content-type", "application/json");
     }
-    Err(last
-        .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("no reachable address for {}", node.name)))
+    req.send()
+        .await
+        .with_context(|| format!("reaching {}", node.name))
 }
 
-/// POSTs a JSON body and fails on any non-success status.
 pub async fn post_json<T: serde::Serialize>(
     client: &Client,
     cfg: &Config,
@@ -88,7 +72,7 @@ pub async fn is_up(client: &Client, cfg: &Config, node: &Node) -> bool {
     )
 }
 
-/// Resolves an A record over DoH, trying each resolver before giving up.
+/// An A record over DoH, trying each resolver in turn.
 pub async fn doh_resolve(client: &Client, name: &str) -> Result<String> {
     let mut last = None;
     for base in DOH {
@@ -132,21 +116,14 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_node_is_reached_under_the_api_path() {
+    fn only_a_remote_node_is_reached_under_the_api_path() {
         assert_eq!(
-            urls(&node(None), "/xctrl", "/traffic"),
-            [
-                "https://asgard.example.test:443/xctrl/traffic",
-                "https://asgard.example.test:8443/xctrl/traffic"
-            ]
+            url(&node(None), "/xctrl", "/traffic"),
+            "https://asgard.example.test/xctrl/traffic"
         );
-    }
-
-    #[test]
-    fn the_local_node_ignores_the_api_path() {
         assert_eq!(
-            urls(&node(Some("http://127.0.0.1:10086")), "/xctrl", "/traffic"),
-            ["http://127.0.0.1:10086/traffic"]
+            url(&node(Some("http://127.0.0.1:10086")), "/xctrl", "/traffic"),
+            "http://127.0.0.1:10086/traffic"
         );
     }
 }

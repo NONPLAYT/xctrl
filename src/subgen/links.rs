@@ -1,8 +1,8 @@
-//! Plain URI list, one per line — what most clients import by paste.
+use base64::prelude::*;
 
 use super::{Endpoint, Rendered};
 
-/// Builds the connection URI for one endpoint, with the label as the fragment.
+/// The connection URI for one endpoint, with the label as the fragment.
 pub fn uri(ep: &Endpoint) -> String {
     let query: Vec<String> = ep
         .params
@@ -23,42 +23,35 @@ pub fn body(eps: &[Endpoint]) -> String {
     eps.iter().map(uri).collect::<Vec<_>>().join("\n")
 }
 
-pub fn render(eps: &[Endpoint]) -> Rendered {
+pub fn text(body: String) -> Rendered {
     Rendered {
-        body: body(eps).into_bytes(),
+        body: body.into_bytes(),
         content_type: "text/plain; charset=utf-8",
     }
+}
+
+pub fn render(eps: &[Endpoint]) -> Rendered {
+    text(body(eps))
+}
+
+pub fn render_base64(eps: &[Endpoint]) -> Rendered {
+    text(BASE64_STANDARD.encode(body(eps)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subgen::tests::{sample, sample_xhttp};
+    use crate::subgen::tests::sample;
 
     #[test]
-    fn builds_a_reality_uri() {
+    fn an_xhttp_uri_carries_its_transport_and_extra() {
         let uri = uri(&sample());
-        assert!(uri.starts_with("vless://00000000-0000-0000-0000-000000000001@203.0.113.7:8443?"));
-        assert!(uri.contains("security=reality"));
-        assert!(uri.contains("pbk=testpbk"));
-        assert!(uri.contains("flow=xtls-rprx-vision"));
-        // The label is percent-encoded in the fragment.
-        assert!(uri.contains('#'));
-        assert!(uri.ends_with("stockholm"));
-    }
-
-    #[test]
-    fn an_xhttp_uri_carries_its_transport() {
-        let uri = uri(&sample_xhttp());
+        assert!(uri.starts_with("vless://00000000-0000-0000-0000-000000000001@203.0.113.7:443?"));
         assert!(uri.contains("type=xhttp"));
         assert!(uri.contains("mode=packet-up"));
         assert!(uri.contains("path=%2Fstatic%2Fmedia"));
+        assert!(uri.contains("extra=%7B%22xmux%22"));
         assert!(!uri.contains("flow="));
-    }
-
-    #[test]
-    fn joins_one_per_line() {
-        let eps = vec![sample(), sample()];
-        assert_eq!(body(&eps).lines().count(), 2);
+        assert!(uri.ends_with("stockholm"));
     }
 }

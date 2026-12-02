@@ -30,8 +30,7 @@ impl Traffic {
     }
 }
 
-/// One node's view, maintained by its agent. Counters are read from xray with
-/// reset, so this file is the only place the running total survives a restart.
+/// One node's lifetime counters, kept by its agent across xray restarts.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
     pub users: BTreeMap<String, Traffic>,
@@ -43,13 +42,10 @@ pub struct Usage {
     pub collected_at: u64,
 }
 
-/// The controller's view: traffic summed across every node, plus enforcement
-/// decisions. Quota checks and everything user-facing read this, never a node's lifetime `Usage`.
+/// The controller's view: period traffic summed across nodes, plus who is cut off.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
-    /// Bytes spent in the current billing period, per user, across all nodes.
-    /// Kept split by direction because that is what clients display; quota
-    /// checks run against the total.
+    /// Bytes spent this period per user; split by direction because clients show it so.
     #[serde(default)]
     pub spent: BTreeMap<String, Traffic>,
     #[serde(default)]
@@ -60,8 +56,7 @@ pub struct Ledger {
     /// Cut off automatically for exhausting the quota; cleared on reset.
     #[serde(default)]
     pub limited: BTreeSet<String>,
-    /// Cut off automatically for passing their expiry date. Unlike `limited`
-    /// this survives a period reset — a new month does not renew an account.
+    /// Cut off for passing their expiry date; unlike `limited`, survives a reset.
     #[serde(default)]
     pub expired: BTreeSet<String>,
     /// Start of the period the counters belong to.
@@ -72,12 +67,10 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Whether the user must not be present in any inbound right now.
     pub fn is_cut_off(&self, user: &str) -> bool {
         self.blocked.contains(user) || self.limited.contains(user) || self.expired.contains(user)
     }
 
-    /// Everyone currently cut off, in the shape pushed to agents.
     pub fn cut_off(&self) -> BTreeSet<String> {
         self.blocked
             .iter()
@@ -87,9 +80,8 @@ impl Ledger {
             .collect()
     }
 
-    /// Folds one node's cumulative counters into the period totals, returning
-    /// what each user added. The caller may record the rises elsewhere too, but
-    /// they are already counted here — this is the only place they are kept.
+    /// Folds one node's cumulative counters into the period totals and returns
+    /// the rises. A counter that went down (agent lost state) re-baselines.
     pub fn absorb(&mut self, node: &str, usage: &Usage) -> Vec<(String, Traffic)> {
         let mut added = Vec::new();
         for (user, traffic) in &usage.users {
@@ -106,7 +98,6 @@ impl Ledger {
         added
     }
 
-    /// Bytes spent this period by a user, per direction.
     pub fn spent_by(&self, user: &str) -> Traffic {
         self.spent.get(user).copied().unwrap_or_default()
     }

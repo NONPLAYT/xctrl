@@ -19,11 +19,9 @@ pub struct Controller {
     pub cfg: Config,
     pub client: Client,
     pub ledger: RwLock<Ledger>,
-    /// Last snapshot from each node, for display only.
+    /// Display only, like `history` and `fetches`.
     pub nodes: RwLock<BTreeMap<String, Usage>>,
-    /// Where the ledger's bytes came from over time. Display only.
     pub history: RwLock<History>,
-    /// Who fetched which subscription. Display only.
     pub fetches: RwLock<Fetches>,
 }
 
@@ -40,7 +38,7 @@ impl Controller {
         }))
     }
 
-    /// One full cycle: collect, roll the period over if due, enforce, push.
+    /// Collect, roll the period over if due, enforce, push.
     pub async fn cycle(&self) -> Result<()> {
         self.collect().await;
         let changed = self.settle().await?;
@@ -50,8 +48,7 @@ impl Controller {
         Ok(())
     }
 
-    /// Pulls counters from every node. A node being down is not fatal — its
-    /// numbers simply do not advance until it comes back.
+    /// Pulls counters from every node; a node that is down just does not advance.
     async fn collect(&self) {
         let now = Utc::now();
         let mut collected = Vec::new();
@@ -65,8 +62,7 @@ impl Controller {
                 Err(e) => eprintln!("traffic {}: {e:#}", node.name),
             }
         }
-        // History is insight, not accounting: failing to persist it must not
-        // stop the cycle that enforces quotas.
+        // History is insight, not accounting: failing to save it must not stop enforcement.
         let mut history = self.history.write().await;
         for (node, rises) in &collected {
             history.record(node, rises, now);
@@ -77,7 +73,6 @@ impl Controller {
         }
     }
 
-    /// Notes a subscription fetch. Best effort, like the history.
     pub async fn record_fetch(&self, user: &str, ip: &str, ua: &str, format: &str) {
         let mut fetches = self.fetches.write().await;
         fetches.record(user, ip, ua, format, Utc::now());
@@ -86,15 +81,14 @@ impl Controller {
         }
     }
 
-    /// Applies the period reset and the quota rules. Returns whether the
-    /// cut-off set changed and therefore needs pushing.
+    /// Applies the period reset and quota rules; true when the cut-off set changed.
     async fn settle(&self) -> Result<bool> {
         let now = Utc::now();
         let mut ledger = self.ledger.write().await;
         let before = ledger.cut_off();
 
         if ledger.reset_at.is_none() {
-            // First run: adopt the current period rather than wiping counters.
+            // First run adopts the current period rather than wiping counters.
             ledger.reset_at = Some(self.cfg.quota.period_start(now));
         } else if self.cfg.quota.is_due(ledger.reset_at, now) {
             eprintln!("quota period rolled over, clearing counters");
@@ -104,8 +98,7 @@ impl Controller {
         }
 
         for user in &self.cfg.users {
-            // Admins are never cut off automatically: locking yourself out of
-            // your own fleet is worse than overshooting a quota.
+            // Locking yourself out of your own fleet is worse than overshooting a quota.
             if user.admin {
                 continue;
             }
@@ -139,8 +132,7 @@ impl Controller {
         Ok(ledger.cut_off() != before)
     }
 
-    /// Pushes the cut-off set to every node. Declarative and idempotent, so a
-    /// node that missed an update converges on the next cycle.
+    /// Pushes the whole cut-off set, so a node that missed one converges next cycle.
     pub async fn push(&self) {
         let cut_off = self.ledger.read().await.cut_off();
         for node in &self.cfg.nodes {
@@ -152,8 +144,6 @@ impl Controller {
         }
     }
 
-    /// Blocks or unblocks by hand. Admins are protected from blocking for the
-    /// same reason they are exempt from quota enforcement.
     pub async fn set_blocked(&self, user: &str, blocked: bool) -> Result<()> {
         let u = self
             .cfg
@@ -179,7 +169,6 @@ impl Controller {
 }
 
 pub async fn run_poller(controller: Arc<Controller>) {
-    // Converge the nodes once at startup before settling into the cycle.
     controller.push().await;
     let mut ticker = tokio::time::interval(POLL);
     loop {

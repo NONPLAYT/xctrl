@@ -20,23 +20,18 @@ use pb::xray::common::serial::TypedMessage;
 use pb::xray::proxy::hysteria::account::Account as HysteriaAccount;
 use pb::xray::proxy::vless::Account as VlessAccount;
 
-/// The account message an inbound expects, picked by its protocol.
-///
-/// Link building stays protocol-agnostic, but this cannot: xray types the
-/// account by protobuf message name, so a new protocol that carries users needs
-/// an arm here and its `.proto` in `build.rs`.
+/// The account an inbound expects. A new protocol needs an arm here and its
+/// `.proto` in `build.rs`; one uuid serves as the key for every protocol.
 pub enum Credential<'a> {
     Vless { id: &'a str, flow: &'a str },
     Hysteria { auth: &'a str },
 }
 
 impl Credential<'_> {
-    /// Reads the protocol off a link scheme, so the caller passes config rather
-    /// than a decision.
     pub fn of<'a>(scheme: &str, secret: &'a str, flow: &'a str) -> Result<Credential<'a>> {
         match scheme {
             "vless" => Ok(Credential::Vless { id: secret, flow }),
-            "hysteria2" | "hy2" => Ok(Credential::Hysteria { auth: secret }),
+            "hysteria2" => Ok(Credential::Hysteria { auth: secret }),
             other => Err(anyhow!("no account type known for scheme {other}")),
         }
     }

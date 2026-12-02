@@ -1,9 +1,5 @@
-//! Observability the controller keeps on the side: where the bytes went over
-//! time, and who is pulling which subscription from where.
-//!
-//! Neither feeds a decision. Quotas run on [`crate::state::Ledger`] alone; this
-//! is history for a person reading `xctrl stats`, so losing it costs insight,
-//! never bytes. It lives on disk only because Nix cannot know it.
+//! Traffic history and subscription fetches for `xctrl stats`. Nothing here
+//! feeds a decision: quotas run on the ledger alone.
 
 use std::collections::BTreeMap;
 
@@ -17,14 +13,11 @@ pub const HISTORY_FILE: &str = "history.json";
 pub const FETCHES_FILE: &str = "fetches.json";
 
 const HOUR: i64 = 3600;
-/// How long hourly resolution is kept before an hour is folded into its day.
 pub const HOURLY_KEEP: Duration = Duration::days(14);
-/// How long daily totals are kept at all.
 const DAILY_KEEP: Duration = Duration::days(400);
-/// Distinct (address, client) pairs remembered per user. A token shared around
-/// shows up as many pairs long before it hits this.
+/// Distinct (address, client) pairs remembered per user.
 const MAX_CLIENTS: usize = 32;
-/// User-Agents are attacker-controlled text; keep the file bounded.
+/// User-Agents are attacker-controlled; keep the file bounded.
 const MAX_UA: usize = 200;
 
 /// Traffic within one time slot, per user and per node.
@@ -59,9 +52,7 @@ impl Bucket {
     }
 }
 
-/// Traffic over time. Recent hours are kept as they are; older ones are folded
-/// into days in the quota offset, so a day here is the same day the billing
-/// period counts in.
+/// Recent hours as they are, older ones folded into days in the quota offset.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct History {
     /// Keyed by the unix time the hour starts at.
@@ -82,10 +73,6 @@ pub fn hour_start(key: i64) -> DateTime<Utc> {
 
 impl History {
     /// Attributes one node's rises to the hour they were collected in.
-    ///
-    /// Collection runs every minute, so a rise lands in the right hour unless
-    /// the controller was down — then the backlog lands in the hour it came
-    /// back, which is the honest thing to show.
     pub fn record(&mut self, node: &str, rises: &[(String, Traffic)], now: DateTime<Utc>) {
         if rises.is_empty() {
             return;
@@ -110,8 +97,7 @@ impl History {
         self.daily = self.daily.split_off(&oldest);
     }
 
-    /// Everything since `from`, at hourly resolution. Only meaningful for
-    /// windows within [`HOURLY_KEEP`].
+    /// Everything since `from`; only meaningful within [`HOURLY_KEEP`].
     pub fn since(&self, from: DateTime<Utc>) -> Bucket {
         let mut sum = Bucket::default();
         for bucket in self.hourly.range(hour_of(from)..).map(|(_, b)| b) {
@@ -120,7 +106,6 @@ impl History {
         sum
     }
 
-    /// Every day on record, merging folded days with the hours not yet folded.
     pub fn days(&self, quota: &Quota) -> BTreeMap<NaiveDate, Bucket> {
         let mut out = self.daily.clone();
         for (key, bucket) in &self.hourly {
@@ -165,7 +150,6 @@ impl UserFetches {
     }
 }
 
-/// Who fetched which subscription, from where, with what.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Fetches {
     #[serde(default)]

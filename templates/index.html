@@ -46,6 +46,10 @@
   .row:active { transform: translateY(1px); }
   .row .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row .hint { color: var(--muted); font-size: .8rem; }
+  .row .kind {
+    color: var(--muted); font-size: .72rem; padding: .1rem .45rem;
+    border: 1px solid var(--line); border-radius: 99px; white-space: nowrap;
+  }
   .label { color: var(--muted); font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; }
   .meter { height: 6px; background: var(--line); border-radius: 99px; overflow: hidden; margin: .6rem 0 .4rem; }
   .meter > span { display: block; height: 100%; background: var(--accent); }
@@ -97,7 +101,8 @@
     {% for l in links %}
     <button class="row" data-copy="{{ l.uri }}">
       <span>{{ l.flag }}</span>
-      <span class="name">{{ l.node }}</span>
+      <span class="name">{{ l.name }}</span>
+      <span class="kind">{{ l.kind }}</span>
       <span class="hint">копировать</span>
     </button>
     {% endfor %}

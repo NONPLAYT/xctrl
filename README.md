@@ -33,7 +33,7 @@ The controller keeps two files beside the ledger, both for reading only — quot
 
 ## Subscriptions
 
-The client is detected by User-Agent and gets the format it understands: Clash / Clash.Meta, sing-box, Xray, Happ, plain links or base64. Browsers get an HTML dashboard with a QR code instead.
+The client is detected by User-Agent and gets the format it understands: mihomo (Clash.Meta), Xray JSON, Happ and Incy (links plus a routing profile; Incy auto-updates it from `/<token>/routing`), plain links or base64. A known platform swaps the link fingerprint for the one configured for it. Browsers get an HTML dashboard with a QR code instead.
 
 Routing policy travels with the subscription: the Clash formats carry a full profile — DNS, sniffer, rule providers, rules — and Happ gets a `happ://routing/onadd/…` line it imports on add. Both come from the operator's flake, not from this repo.
 

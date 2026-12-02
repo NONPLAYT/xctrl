@@ -1,10 +1,5 @@
-//! The node agent: keeps the local xray's user list matching the config, and
-//! reports what it measured.
-//!
-//! The agent decides nothing. Which users exist comes from Nix; who is cut off
-//! is pushed by the controller. Its only judgement call is that it caches the
-//! cut-off set on disk, so a restart while the controller is unreachable does
-//! not silently re-admit everyone.
+//! The node agent: keeps the local xray's users matching the config minus the
+//! cut-off set the controller pushes, and reports traffic.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -25,8 +20,7 @@ use crate::state::{self, Usage};
 use crate::xray::{Credential, Xray};
 
 const TICK: Duration = Duration::from_secs(60);
-/// Collecting resets xray's counters, so back-to-back polls would shred the
-/// resolution of the numbers. Debounce them.
+/// Collecting resets xray's counters, so back-to-back polls are debounced.
 const DEBOUNCE: Duration = Duration::from_secs(3);
 /// A user who moved bytes within this window counts as online.
 const ONLINE_TTL: u64 = 180;
@@ -75,19 +69,23 @@ pub async fn run(cfg: Config) -> Result<()> {
 }
 
 async fn auth(State(agent): State<Arc<Agent>>, req: Request, next: Next) -> Response {
-    let expected = format!("Bearer {}", agent.cfg.token);
+    check_bearer(&agent.cfg.token, req, next).await
+}
+
+pub async fn check_bearer(token: &str, req: Request, next: Next) -> Response {
     let got = req
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    if got == Some(expected.as_str()) {
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if got == Some(token) {
         next.run(req).await
     } else {
         StatusCode::UNAUTHORIZED.into_response()
     }
 }
 
-/// Liveness of the thing we actually care about — xray, not this process.
+/// Liveness of xray, not of this process.
 async fn health(State(agent): State<Arc<Agent>>) -> StatusCode {
     if agent.xray.alive().await {
         StatusCode::OK
@@ -105,9 +103,7 @@ async fn force_sync(State(agent): State<Arc<Agent>>) -> Response {
     report(sync(&agent).await)
 }
 
-/// Replaces the cut-off set wholesale. Declarative on purpose: the controller
-/// sends the full truth every time, so a lost message cannot leave the node
-/// holding a stale opinion about one user.
+/// Replaces the cut-off set wholesale, so a lost push cannot leave one user stale.
 async fn set_cut_off(
     State(agent): State<Arc<Agent>>,
     Json(users): Json<BTreeSet<String>>,
@@ -157,10 +153,8 @@ async fn collect_debounced(agent: &Agent) {
     }
 }
 
-/// Drains xray's counters into the on-disk running total.
-///
-/// The read resets the counters, so anything not persisted here is lost for
-/// good — never drop the result of this call.
+/// Drains xray's counters into the on-disk running total. The read resets them,
+/// so anything not persisted here is lost for good.
 async fn collect(agent: &Agent) -> Result<()> {
     let samples = agent.xray.traffic(true).await?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -187,10 +181,7 @@ async fn collect(agent: &Agent) -> Result<()> {
     state::save(&agent.cfg.state_dir, USAGE_FILE, &*usage)
 }
 
-/// Brings every inbound on this node to the user list it should have.
-///
-/// Each inbound serves exactly one group, so a user of another group appearing
-/// in it is drift and gets removed.
+/// Brings every inbound to its group's users; anyone else in it is removed.
 async fn sync(agent: &Agent) -> Result<()> {
     let cut_off = agent.cut_off.read().await.clone();
     for inbound in &agent.inbounds {
@@ -203,8 +194,6 @@ async fn sync(agent: &Agent) -> Result<()> {
 
         let flow = inbound.link.params.get("flow").cloned().unwrap_or_default();
         for user in desired.iter().filter(|u| !actual.contains(&u.name)) {
-            // A user's key is one secret whatever the inbound speaks: a uuid to
-            // vless, the auth password to hysteria.
             let credential = Credential::of(&inbound.link.scheme, &user.uuid, &flow)?;
             agent
                 .xray

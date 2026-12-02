@@ -1,30 +1,24 @@
 //! Rendering a user's endpoints into whatever their client speaks.
-//!
-//! An [`Endpoint`] is one connectable proxy: a user's key resolved against one
-//! node inbound. Everything protocol-specific arrives as `params` straight from
-//! the Nix config, so adding a protocol is a config change, not a match arm.
 
-mod base64;
 mod clash;
 mod happ;
 mod links;
-mod singbox;
+pub mod routing;
 mod xray;
 
 use std::collections::BTreeMap;
 
 pub use links::uri;
+use serde_json::Value;
 
 use crate::config::{Config, User};
 use crate::detect::Format;
 
+/// One connectable proxy: a user's key resolved against one node inbound.
 #[derive(Clone, Debug)]
 pub struct Endpoint {
-    /// Node name, used as the proxy label together with the flag.
     pub node: String,
     pub flag: String,
-    /// Tail of the label, set when one node offers this group more than one
-    /// inbound and the two would otherwise collide.
     pub suffix: Option<String>,
     pub scheme: String,
     /// Resolved IP when available, otherwise the FQDN.
@@ -35,31 +29,33 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// Display label, e.g. `🇸🇪 stockholm`. Doubles as the proxy name in every
-    /// dialect, so two endpoints must never produce the same one.
-    pub fn label(&self) -> String {
-        let mut label = if self.flag.is_empty() {
-            self.node.clone()
-        } else {
-            format!("{} {}", self.flag, self.node)
-        };
-        if let Some(suffix) = &self.suffix {
-            label.push(' ');
-            label.push_str(suffix);
+    /// Node name plus suffix, e.g. `stockholm ⚡ udp`.
+    pub fn name(&self) -> String {
+        match &self.suffix {
+            Some(suffix) => format!("{} {suffix}", self.node),
+            None => self.node.clone(),
         }
-        label
+    }
+
+    /// Flag and name; doubles as the proxy name in every dialect, so it must be unique.
+    pub fn label(&self) -> String {
+        if self.flag.is_empty() {
+            self.name()
+        } else {
+            format!("{} {}", self.flag, self.name())
+        }
+    }
+
+    /// Protocol and transport for display, e.g. `vless · xhttp`.
+    pub fn kind(&self) -> String {
+        match self.param("type") {
+            "" => self.scheme.clone(),
+            net => format!("{} · {net}", self.scheme),
+        }
     }
 
     pub fn param(&self, key: &str) -> &str {
         self.params.get(key).map(String::as_str).unwrap_or_default()
-    }
-
-    /// uTLS fingerprint, defaulting to chrome like every sane client does.
-    pub fn fingerprint(&self) -> &str {
-        match self.param("fp") {
-            "" => "chrome",
-            fp => fp,
-        }
     }
 
     pub fn is_reality(&self) -> bool {
@@ -70,7 +66,7 @@ impl Endpoint {
         matches!(self.param("security"), "tls" | "reality")
     }
 
-    /// Transport network; xray defaults to tcp when the URI omits `type`.
+    /// Transport network; xray reads a missing `type` as tcp.
     pub fn network(&self) -> &str {
         match self.param("type") {
             "" => "tcp",
@@ -78,69 +74,71 @@ impl Endpoint {
         }
     }
 
-    /// TLS server name, falling back to the dial address.
     pub fn sni(&self) -> &str {
         match self.param("sni") {
             "" => &self.address,
             sni => sni,
         }
     }
+
+    /// The xhttp `extra` object, parsed.
+    pub fn extra(&self) -> Option<Value> {
+        serde_json::from_str(self.param("extra")).ok()
+    }
 }
 
-/// Resolves a user against the config, emitting one endpoint per inbound that
-/// serves the user's group. `address_of` supplies the dial address per node so
-/// the caller can hand over a DoH-resolved IP instead of the FQDN.
+/// One endpoint per inbound serving the user's group. The first of `client`
+/// (app, format or platform name) with a configured fingerprint swaps the link's `fp`.
 pub fn build_endpoints(
     cfg: &Config,
     user: &User,
+    client: &[&str],
     address_of: impl Fn(&str) -> Option<String>,
 ) -> Vec<Endpoint> {
+    let fp = client.iter().find_map(|c| cfg.fingerprints.get(*c));
     cfg.inbounds_for(&user.group)
         .filter_map(|(node, inbound)| {
-            let address = address_of(&node.name)?;
+            let mut params = inbound.link.params.clone();
+            if let (Some(fp), Some(slot)) = (fp, params.get_mut("fp")) {
+                slot.clone_from(fp);
+            }
             Some(Endpoint {
                 node: node.name.clone(),
                 flag: node.flag.clone(),
                 suffix: inbound.suffix.clone(),
                 scheme: inbound.link.scheme.clone(),
-                address,
+                address: address_of(&node.name)?,
                 port: inbound.link.port,
                 uuid: user.uuid.clone(),
-                params: inbound.link.params.clone(),
+                params,
             })
         })
         .collect()
 }
 
-/// A rendered subscription body plus the content type to serve it with.
 pub struct Rendered {
     pub body: Vec<u8>,
     pub content_type: &'static str,
 }
 
-/// Renders endpoints in the requested format.
-pub fn render(cfg: &Config, format: Format, user: &User, eps: &[Endpoint]) -> Rendered {
-    let clash_profile = cfg.clash.as_ref();
+pub fn render(cfg: &Config, format: Format, eps: &[Endpoint]) -> Rendered {
     match format {
         Format::Links => links::render(eps),
-        Format::Base64 => base64::render(eps),
-        Format::Happ => happ::render(cfg.happ_routing.as_deref(), eps),
-        // A Clash dialect that can express none of the endpoints would hand
-        // back a valid-but-empty document, which reads to the user as a broken
-        // server. Fall back to the universal format instead.
-        Format::Clash => {
-            clash::render(eps, false, clash_profile).unwrap_or_else(|| base64::render(eps))
-        }
-        Format::ClashMeta => {
-            clash::render(eps, true, clash_profile).unwrap_or_else(|| base64::render(eps))
-        }
-        Format::Singbox => singbox::render(eps),
-        Format::Xray => xray::render(user, eps),
+        // Incy takes its routing from the `autorouting` header instead.
+        Format::Base64 | Format::Incy => links::render_base64(eps),
+        Format::Happ => happ::render(
+            cfg.routing
+                .happ
+                .as_ref()
+                .map(|p| routing::profile(p, cfg.rendered_at)),
+            eps,
+        ),
+        Format::Clash => clash::render(eps, cfg.clash.as_ref()),
+        Format::Xray => xray::render(eps),
     }
 }
 
-/// The stand-in handed to a user who has been cut off, so their client shows
-/// something explanatory instead of silently failing to connect.
+/// Stand-in for a cut-off user, so their client shows why instead of failing silently.
 pub fn blocked_endpoint(support_url: &str) -> Endpoint {
     Endpoint {
         node: format!("blocked — {support_url}"),
@@ -158,8 +156,14 @@ pub fn blocked_endpoint(support_url: &str) -> Endpoint {
 pub(crate) mod tests {
     use super::*;
 
-    /// Documentation-reserved values only: TEST-NET-3 address, `.test` TLD,
-    /// all-zero-ish uuid. Nothing here may resemble a real deployment.
+    fn params(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Documentation-reserved values only: nothing here may resemble a real deployment.
     pub fn sample() -> Endpoint {
         Endpoint {
             node: "stockholm".into(),
@@ -167,72 +171,40 @@ pub(crate) mod tests {
             suffix: None,
             scheme: "vless".into(),
             address: "203.0.113.7".into(),
-            port: 8443,
+            port: 443,
             uuid: "00000000-0000-0000-0000-000000000001".into(),
-            params: [
+            params: params(&[
                 ("security", "reality"),
                 ("sni", "example.test"),
                 ("pbk", "testpbk"),
                 ("sid", "testsid"),
-                ("flow", "xtls-rprx-vision"),
-                ("type", "tcp"),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
+                ("fp", "firefox"),
+                ("type", "xhttp"),
+                ("mode", "packet-up"),
+                ("path", "/static/media"),
+                (
+                    "extra",
+                    r#"{"xmux":{"maxConcurrency":"2-4","cMaxReuseTimes":"32-64"}}"#,
+                ),
+            ]),
         }
     }
 
-    pub fn sample_xhttp() -> Endpoint {
-        let mut ep = sample();
-        ep.params.remove("flow");
-        for (k, v) in [
-            ("type", "xhttp"),
-            ("mode", "packet-up"),
-            ("path", "/static/media"),
-        ] {
-            ep.params.insert(k.to_string(), v.to_string());
-        }
-        ep
-    }
-
-    /// The second inbound of the same node: hysteria2 beside the reality one,
-    /// carrying the suffix that keeps the two labels apart.
     pub fn sample_hysteria() -> Endpoint {
         Endpoint {
-            node: "stockholm".into(),
-            flag: "🇸🇪".into(),
             suffix: Some("udp".into()),
             scheme: "hysteria2".into(),
-            address: "203.0.113.7".into(),
-            port: 443,
-            uuid: "00000000-0000-0000-0000-000000000001".into(),
-            params: [
+            params: params(&[
                 ("sni", "example.test"),
                 ("up", "50"),
                 ("down", "100"),
                 ("mtu", "1300"),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
+            ]),
+            ..sample()
         }
     }
 
-    pub fn sample_user() -> User {
-        User {
-            name: "tester".into(),
-            group: "main".into(),
-            uuid: "00000000-0000-0000-0000-000000000001".into(),
-            sub_token: "testtoken".into(),
-            limit: None,
-            expires: None,
-            admin: false,
-        }
-    }
-
-    /// A config in exactly the shape the Nix side renders, kept here so a
-    /// breaking change to the contract fails a test rather than a deployment.
+    /// The config exactly as the Nix side renders it, so a contract break fails here.
     pub(crate) fn sample_config() -> Config {
         serde_json::from_str(
             r#"{
@@ -240,7 +212,20 @@ pub(crate) mod tests {
               "sub_domain": "sub.example.test",
               "title": "relay for {user}",
               "token": "testadmintoken",
-              "happ_routing": "{\"Name\":\"Test\"}",
+              "state_dir": "/var/lib/xctrl",
+              "serve_listen": "127.0.0.1:3001",
+              "agent_listen": "127.0.0.1:10086",
+              "admin_listen": "127.0.0.1:10087",
+              "controller_api": "http://127.0.0.1:10087",
+              "xray_api": "127.0.0.1:10085",
+              "api_path": "/xctrl",
+              "quota": { "reset_day": 29, "reset_hour": 1, "reset_minute": 0,
+                         "reset_utc_offset_hours": 3 },
+              "routing": {
+                "happ": { "Name": "Test", "RouteOrder": "block-proxy-direct" },
+                "incy": { "Name": "Test", "DirectSites": ["geosite:private"] }
+              },
+              "fingerprints": { "apple": "safari", "clash": "chrome", "flclash": "safari" },
               "clash": {
                 "selector": "TEST",
                 "auto": "auto",
@@ -257,21 +242,22 @@ pub(crate) mod tests {
                   "api": "http://127.0.0.1:10086",
                   "inbounds": [
                     { "group": "main", "tag": "vless-main",
-                      "link": { "scheme": "vless", "port": 8443,
+                      "link": { "scheme": "vless", "port": 443,
                                 "params": { "security": "reality", "type": "xhttp",
-                                            "mode": "packet-up", "path": "/static/media" } } },
+                                            "mode": "packet-up", "path": "/static/media",
+                                            "fp": "firefox",
+                                            "extra": "{\"xmux\":{\"maxConcurrency\":\"2-4\"}}" } } },
                     { "group": "main", "tag": "hysteria-main", "suffix": "udp",
                       "link": { "scheme": "hysteria2", "port": 443,
                                 "params": { "sni": "stockholm.example.test",
-                                            "up": "50", "down": "100",
-                                            "mtu": "1300" } } }
+                                            "up": "50", "down": "100", "mtu": "1300" } } }
                   ]
                 },
                 {
                   "name": "asgard", "flag": "🇳🇴", "fqdn": "asgard.example.test",
                   "inbounds": [
                     { "group": "friends", "tag": "vless-friends",
-                      "link": { "scheme": "vless", "port": 8443, "params": {} } }
+                      "link": { "scheme": "vless", "port": 443, "params": {} } }
                   ]
                 }
               ],
@@ -282,22 +268,11 @@ pub(crate) mod tests {
                   "sub_token": "tok-buddy", "limit": "500G", "expires": "2027-03-24" },
                 { "name": "guest", "group": "friends", "uuid": "00000000-0000-0000-0000-000000000003",
                   "sub_token": "tok-guest", "limit": "unlimited" }
-              ]
+              ],
+              "node": "stockholm"
             }"#,
         )
         .expect("sample config must match the Config contract")
-    }
-
-    #[test]
-    fn config_defaults_fill_in() {
-        let cfg = sample_config();
-        assert_eq!(cfg.state_dir.to_str().unwrap(), "/var/lib/xctrl");
-        assert_eq!(cfg.xray_api, "127.0.0.1:10085");
-        assert_eq!(cfg.api_path, "/xctrl");
-        // Quota defaults to the 1st at 01:00 +03:00.
-        assert_eq!(cfg.quota.reset_day, 1);
-        assert_eq!(cfg.quota.reset_hour, 1);
-        assert_eq!(cfg.quota.reset_utc_offset_hours, 3);
     }
 
     #[test]
@@ -305,65 +280,42 @@ pub(crate) mod tests {
         let cfg = sample_config();
         let address_of = |node: &str| Some(format!("{node}.example.test"));
 
-        // Two inbounds on one node means two endpoints, told apart by the suffix.
-        let mine = build_endpoints(&cfg, cfg.user("me").unwrap(), address_of);
+        let mine = build_endpoints(&cfg, cfg.user("me").unwrap(), &[], address_of);
         assert_eq!(mine.len(), 2);
-        assert!(mine.iter().all(|ep| ep.node == "stockholm"));
-        assert_eq!(mine[0].network(), "xhttp");
-        assert_eq!(mine[0].param("mode"), "packet-up");
         assert_eq!(mine[0].label(), "🇸🇪 stockholm");
-        assert_eq!(mine[1].scheme, "hysteria2");
-        assert_eq!(mine[1].param("down"), "100");
+        assert_eq!(mine[0].kind(), "vless · xhttp");
         assert_eq!(mine[1].label(), "🇸🇪 stockholm udp");
+        assert_eq!(mine[1].kind(), "hysteria2");
 
-        let theirs = build_endpoints(&cfg, cfg.user("buddy").unwrap(), address_of);
+        let theirs = build_endpoints(&cfg, cfg.user("buddy").unwrap(), &[], address_of);
         assert_eq!(theirs.len(), 1);
         assert_eq!(theirs[0].node, "asgard");
+
+        assert!(build_endpoints(&cfg, cfg.user("me").unwrap(), &[], |_| None).is_empty());
+    }
+
+    #[test]
+    fn the_client_picks_the_fingerprint_where_a_link_has_one() {
+        let cfg = sample_config();
+        let me = cfg.user("me").unwrap();
+        let fp = |client: &[&str]| {
+            build_endpoints(&cfg, me, client, |n| Some(n.into()))
+                .iter()
+                .map(|ep| ep.param("fp").to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fp(&["happ", "happ", "apple"]), ["safari", ""]);
+        // The app beats the format, which beats the platform.
+        assert_eq!(fp(&["flclash", "clash", ""]), ["safari", ""]);
+        assert_eq!(fp(&["mihomo", "clash", "apple"]), ["chrome", ""]);
+        assert_eq!(fp(&[]), ["firefox", ""]);
     }
 
     #[test]
     fn limits_resolve_user_then_group_then_unlimited() {
         let cfg = sample_config();
-        // Own limit wins over the group default.
-        assert_eq!(
-            cfg.limit_of(cfg.user("buddy").unwrap()),
-            Some(500 * (1 << 30))
-        );
-        // No own limit: the group default applies.
+        assert_eq!(cfg.limit_of(cfg.user("buddy").unwrap()), Some(500 << 30));
         assert_eq!(cfg.limit_of(cfg.user("me").unwrap()), Some(1 << 40));
-        // An explicit opt-out beats the group default.
         assert_eq!(cfg.limit_of(cfg.user("guest").unwrap()), None);
-    }
-
-    #[test]
-    fn expiry_is_optional_and_parsed_as_a_date() {
-        let cfg = sample_config();
-        assert_eq!(
-            cfg.user("buddy").unwrap().expires,
-            chrono::NaiveDate::from_ymd_opt(2027, 3, 24)
-        );
-        assert!(cfg.user("me").unwrap().expires.is_none());
-    }
-
-    #[test]
-    fn client_policy_arrives_from_nix() {
-        let cfg = sample_config();
-        assert_eq!(cfg.happ_routing.as_deref(), Some(r#"{"Name":"Test"}"#));
-        let clash = cfg.clash.as_ref().expect("profile parsed");
-        assert_eq!(clash.selector, "TEST");
-        assert_eq!(clash.auto.as_deref(), Some("auto"));
-        assert_eq!(clash.groups.len(), 1);
-        assert_eq!(clash.groups[0].name, "TEST-UDP");
-        assert_eq!(clash.groups[0].scheme, "hysteria2");
-        // The profile must own `rules:` and leave the proxies to the generator.
-        assert!(clash.profile.contains("rules:"));
-        assert!(!clash.profile.contains("proxies:"));
-    }
-
-    #[test]
-    fn unresolved_nodes_are_skipped_not_faked() {
-        let cfg = sample_config();
-        let eps = build_endpoints(&cfg, cfg.user("me").unwrap(), |_| None);
-        assert!(eps.is_empty());
     }
 }

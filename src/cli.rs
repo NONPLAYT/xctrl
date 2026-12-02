@@ -156,7 +156,6 @@ pub async fn export(cfg: &Config, user: &str) -> Result<()> {
         .user(user)
         .with_context(|| format!("no such user: {user}"))?;
 
-    // Best effort: a live controller tells us whether they are cut off.
     let cut_off: BTreeSet<String> = match snapshot(cfg).await {
         Ok(snap) => snap.ledger.cut_off(),
         Err(e) => {
@@ -168,18 +167,15 @@ pub async fn export(cfg: &Config, user: &str) -> Result<()> {
     let client = remote::client()?;
     let mut addrs = BTreeMap::new();
     for node in &cfg.nodes {
-        let addr = match &node.addr {
-            Some(addr) => addr.clone(),
-            None => remote::doh_resolve(&client, &node.fqdn)
-                .await
-                .unwrap_or_else(|e| {
-                    eprintln!(
-                        "warning: resolve {} failed ({e:#}), using the name",
-                        node.fqdn
-                    );
-                    node.fqdn.clone()
-                }),
-        };
+        let addr = remote::doh_resolve(&client, &node.fqdn)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!(
+                    "warning: resolve {} failed ({e:#}), using the name",
+                    node.fqdn
+                );
+                node.fqdn.clone()
+            });
         addrs.insert(node.name.clone(), addr);
     }
 
@@ -187,7 +183,7 @@ pub async fn export(cfg: &Config, user: &str) -> Result<()> {
     let endpoints = if blocked {
         vec![subgen::blocked_endpoint(&cfg.support_url)]
     } else {
-        subgen::build_endpoints(cfg, u, |node| addrs.get(node).cloned())
+        subgen::build_endpoints(cfg, u, &[], |node| addrs.get(node).cloned())
     };
 
     let mark = if blocked { "  [CUT OFF]" } else { "" };
@@ -203,8 +199,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) ->
     serde_json::from_str(&body).with_context(|| format!("parsing controller {path}"))
 }
 
-/// A byte count for a table cell, with nothing shown as a dash so the eye
-/// lands on the rows that matter.
+/// A byte count for a table cell, zero as a dash.
 fn cell(bytes: u64) -> String {
     if bytes == 0 { "-".into() } else { human(bytes) }
 }
@@ -231,8 +226,7 @@ fn fleet_stats(cfg: &Config, snap: &Snapshot, history: &History, days: usize) ->
     let last_24h = history.since(now - Duration::hours(23));
     let last_7d = history.since(now - Duration::days(7) + Duration::hours(1));
 
-    // The busiest hour of the week per user: a burst says something different
-    // from a steady drip of the same size.
+    // Busiest hour of the week per user.
     let mut peak: BTreeMap<&str, (u64, i64)> = BTreeMap::new();
     let week_from = (now - Duration::days(7)).timestamp();
     for (key, bucket) in history.hourly.range(week_from..) {
@@ -374,7 +368,7 @@ fn user_stats(
     }
     table(&rows);
 
-    // Only hours that moved anything: a quiet night is not worth a screen.
+    // Only hours that moved anything.
     let from = (Utc::now() - Duration::hours(hours.saturating_sub(1) as i64)).timestamp();
     let from = from.div_euclid(3600) * 3600;
     let mut rows = vec![header("hour")];
