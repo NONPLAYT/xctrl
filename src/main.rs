@@ -3,13 +3,13 @@ mod cli;
 mod config;
 mod controller;
 mod detect;
+mod mihomo;
 mod quota;
 mod remote;
 mod serve;
 mod state;
 mod stats;
 mod subgen;
-mod xray;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "xctrl",
     version,
-    about = "Xray control plane driven by a NixOS flake"
+    about = "mihomo control plane driven by a NixOS flake"
 )]
 struct Cli {
     #[arg(
@@ -34,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the node agent: project users onto the local xray, report traffic.
+    /// Run the node agent: project users onto the local mihomo, meter traffic.
     Agent,
     /// Run the controller and subscription server.
     Serve,
@@ -60,8 +60,6 @@ enum Cmd {
         #[arg(long, default_value_t = 24)]
         hours: usize,
     },
-    /// Who fetches subscriptions, from which addresses and clients.
-    Subs { user: Option<String> },
 }
 
 #[tokio::main]
@@ -78,6 +76,5 @@ async fn main() -> Result<()> {
         Cmd::Unblock { user } => cli::set_blocked(&cfg, &user, false).await,
         Cmd::Export { user } => cli::export(&cfg, &user).await,
         Cmd::Stats { user, days, hours } => cli::stats(&cfg, user.as_deref(), days, hours).await,
-        Cmd::Subs { user } => cli::subs(&cfg, user.as_deref()).await,
     }
 }

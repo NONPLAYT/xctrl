@@ -1,6 +1,6 @@
 # xctrl
 
-Xray control plane for a NixOS fleet. One Rust binary that acts as a **node agent**, a **quota controller** and a **subscription server** — no web panel, no database.
+mihomo control plane for a NixOS fleet. One Rust binary that acts as a **node agent**, a **quota controller** and a **subscription server** — no web panel, no database.
 
 The distinguishing idea: **the NixOS flake is the source of truth.** Users, groups, nodes, inbounds and quotas are declared in Nix and rendered into a single JSON config through a sops template. `xctrl` only ever reads that file. The only state it owns is what Nix cannot know — bytes actually spent, who is currently cut off, and when the billing period last rolled over.
 
@@ -10,13 +10,13 @@ That makes this deliberately unportable: it is built for NixOS and assumes sops-
 
 | command | runs where | does |
 |---|---|---|
-| `xctrl agent` | every node | projects the user list onto the local xray over gRPC, collects traffic |
+| `xctrl agent` | every node | projects the user list onto the local mihomo over its REST API, meters traffic |
 | `xctrl serve` | one host | polls agents, sums traffic fleet-wide, enforces quotas, serves subscriptions |
-| `xctrl ls\|status\|sync\|block\|unblock\|export\|stats\|subs` | anywhere with the token | management over the agents' HTTP API |
+| `xctrl ls\|status\|sync\|block\|unblock\|export\|stats` | anywhere with the token | management over the agents' HTTP API |
 
 ## Groups
 
-A group is a tenant: a set of users served by a set of node inbounds. Two groups on one node means two independent VPNs sharing a machine — each with its own xray inbound, its own reality keys and its own traffic accounting. Users never see nodes outside their group.
+A group is a tenant: a set of users served by a set of node inbounds. Two groups on one node means two independent VPNs sharing a machine — each with its own mihomo listener, its own reality keys and its own traffic accounting. Users never see nodes outside their group.
 
 ## Quotas
 
@@ -26,10 +26,7 @@ The reset boundary is a day of the month (1–31, clamped to the last day of sho
 
 ## Statistics
 
-The controller keeps two files beside the ledger, both for reading only — quotas never look at them:
-
-- `history.json` — every byte the ledger absorbs, also bucketed per hour, per user and per node. Hours older than 14 days fold into days (in the quota offset); days are kept for ~400 days. `xctrl stats` shows everyone's last hour / day / week with their busiest hour and a per-day table; `xctrl stats <user> [--days N] [--hours N]` breaks one user down.
-- `fetches.json` — who pulled each subscription: per user, the distinct address + User-Agent pairs (up to 32, most recent first) with first/last seen, count and the format served. The address comes from nginx's `X-Real-IP`. `xctrl subs [user]` prints it; one token showing up from many addresses is a shared subscription.
+The controller keeps `history.json` beside the ledger, for reading only — quotas never look at it. It records every byte the ledger absorbs, also bucketed per hour, per user and per node. Hours older than 14 days fold into days (in the quota offset); days are kept for ~400 days. `xctrl stats` shows everyone's last hour / day / week with their busiest hour and a per-day table; `xctrl stats <user> [--days N] [--hours N]` breaks one user down.
 
 ## Subscriptions
 
@@ -47,6 +44,6 @@ nix build github:NONPLAYT/xctrl        # ./result/bin/xctrl
 ## Development
 
 ```bash
-nix develop        # cargo, clippy, rust-analyzer, protobuf
+nix develop        # cargo, clippy, rust-analyzer
 cargo test
 ```

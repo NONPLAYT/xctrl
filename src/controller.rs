@@ -10,7 +10,7 @@ use tokio::sync::RwLock;
 use crate::config::Config;
 use crate::remote;
 use crate::state::{self, Ledger, Traffic, Usage};
-use crate::stats::{self, Fetches, History};
+use crate::stats::{self, History};
 
 const LEDGER_FILE: &str = "ledger.json";
 const POLL: Duration = Duration::from_secs(60);
@@ -19,10 +19,9 @@ pub struct Controller {
     pub cfg: Config,
     pub client: Client,
     pub ledger: RwLock<Ledger>,
-    /// Display only, like `history` and `fetches`.
+    /// Display only, like `history`.
     pub nodes: RwLock<BTreeMap<String, Usage>>,
     pub history: RwLock<History>,
-    pub fetches: RwLock<Fetches>,
 }
 
 impl Controller {
@@ -33,7 +32,6 @@ impl Controller {
             ledger: RwLock::new(ledger),
             nodes: RwLock::new(BTreeMap::new()),
             history: RwLock::new(state::load(&cfg.state_dir, stats::HISTORY_FILE)),
-            fetches: RwLock::new(state::load(&cfg.state_dir, stats::FETCHES_FILE)),
             cfg,
         }))
     }
@@ -70,14 +68,6 @@ impl Controller {
         history.compact(&self.cfg.quota, now);
         if let Err(e) = state::save(&self.cfg.state_dir, stats::HISTORY_FILE, &*history) {
             eprintln!("save history: {e:#}");
-        }
-    }
-
-    pub async fn record_fetch(&self, user: &str, ip: &str, ua: &str, format: &str) {
-        let mut fetches = self.fetches.write().await;
-        fetches.record(user, ip, ua, format, Utc::now());
-        if let Err(e) = state::save(&self.cfg.state_dir, stats::FETCHES_FILE, &*fetches) {
-            eprintln!("save fetches: {e:#}");
         }
     }
 

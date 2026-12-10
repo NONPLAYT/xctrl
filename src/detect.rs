@@ -36,7 +36,10 @@ impl Format {
 
 /// First match wins.
 const CLIENTS: &[(&str, Format)] = &[
-    (r"(?i)^(clash|mihomo|flclash|stash)", Format::Clash),
+    (
+        r"(?i)^(clash|mihomo|flclash|stash|rabbit-hole)",
+        Format::Clash,
+    ),
     (r"(?i)^happ", Format::Happ),
     (r"^INCY/", Format::Incy),
     (r"(?i)^(v2rayng|v2rayn|streisand|ktor-client)", Format::Xray),
@@ -97,6 +100,15 @@ mod tests {
     fn detects_known_clients() {
         assert_eq!(detect("mihomo/1.19.0"), Format::Clash);
         assert_eq!(detect("clash-verge/2.0.0"), Format::Clash);
+        assert_eq!(detect("ClashMeta/1.19.17; mihomo/1.19.17"), Format::Clash);
+        assert_eq!(
+            detect("Rabbit-Hole/iOS (1.5.0-207; language en_US)"),
+            Format::Clash
+        );
+        assert_eq!(
+            detect("Clash-Meta/RabbitHole (Build 180; language ru)"),
+            Format::Clash
+        );
         assert_eq!(detect("Happ/1.0"), Format::Happ);
         assert_eq!(detect("INCY/2.1/android"), Format::Incy);
         assert_eq!(detect("v2rayNG/1.8.0"), Format::Xray);
@@ -116,6 +128,10 @@ mod tests {
     fn the_app_is_the_first_user_agent_token() {
         assert_eq!(app("FlClash/0.8.92 clash-verge"), "flclash");
         assert_eq!(app("clash-verge/v2.4.2"), "clash-verge");
+        assert_eq!(
+            app("Rabbit-Hole/iOS (1.5.0-207; language en_US)"),
+            "rabbit-hole"
+        );
         assert_eq!(app(""), "");
     }
 

@@ -1,8 +1,0 @@
-syntax = "proto3";
-
-package xray.proxy.hysteria.account;
-option go_package = "github.com/xtls/xray-core/proxy/hysteria/account";
-
-message Account {
-  string auth = 1;
-}

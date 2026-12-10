@@ -217,7 +217,9 @@ pub(crate) mod tests {
               "agent_listen": "127.0.0.1:10086",
               "admin_listen": "127.0.0.1:10087",
               "controller_api": "http://127.0.0.1:10087",
-              "xray_api": "127.0.0.1:10085",
+              "mihomo": { "api": "127.0.0.1:9090", "secret": "testsecret",
+                          "base": { "listeners": [ { "name": "vless-main" },
+                                                   { "name": "hysteria-main" } ] } },
               "api_path": "/xctrl",
               "quota": { "reset_day": 29, "reset_hour": 1, "reset_minute": 0,
                          "reset_utc_offset_hours": 3 },
@@ -226,6 +228,7 @@ pub(crate) mod tests {
                 "incy": { "Name": "Test", "DirectSites": ["geosite:private"] }
               },
               "fingerprints": { "apple": "safari", "clash": "chrome", "flclash": "safari" },
+              "app_headers": { "rabbit-hole": { "display-mode": "single" } },
               "clash": {
                 "selector": "TEST",
                 "auto": "auto",

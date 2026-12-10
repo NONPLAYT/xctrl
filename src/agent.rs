@@ -1,11 +1,11 @@
-//! The node agent: keeps the local xray's users matching the config minus the
-//! cut-off set the controller pushes, and reports traffic.
+//! The node agent: keeps the local mihomo's users matching the config minus the
+//! cut-off set the controller pushes, and meters their traffic.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
@@ -16,11 +16,14 @@ use tokio::sync::{Mutex, RwLock};
 use tokio::time::Instant;
 
 use crate::config::{Config, Inbound};
-use crate::state::{self, Usage};
-use crate::xray::{Credential, Xray};
+use crate::mihomo::{Mihomo, Roster};
+use crate::state::{self, Traffic, Usage};
 
 const TICK: Duration = Duration::from_secs(60);
-/// Collecting resets xray's counters, so back-to-back polls are debounced.
+/// mihomo only reports open connections, so whatever a connection moves
+/// between its last poll and its close is never counted.
+const METER: Duration = Duration::from_secs(1);
+/// Collecting writes the running total to disk, so back-to-back polls are debounced.
 const DEBOUNCE: Duration = Duration::from_secs(3);
 /// A user who moved bytes within this window counts as online.
 const ONLINE_TTL: u64 = 180;
@@ -31,26 +34,40 @@ struct Agent {
     cfg: Config,
     node: String,
     inbounds: Vec<Inbound>,
-    xray: Xray,
+    mihomo: Mihomo,
+    base: serde_json::Value,
     cut_off: RwLock<BTreeSet<String>>,
     usage: RwLock<Usage>,
+    meter: Mutex<Meter>,
     gate: Mutex<Option<Instant>>,
+}
+
+#[derive(Default)]
+struct Meter {
+    /// Bytes each open connection had at the last poll, by connection id.
+    open: HashMap<String, Traffic>,
+    /// Bytes metered since the last collect, by user.
+    pending: BTreeMap<String, Traffic>,
 }
 
 pub async fn run(cfg: Config) -> Result<()> {
     let node = cfg.local()?;
+    let mihomo = cfg.mihomo.as_ref().context("config has no mihomo block")?;
     let agent = Arc::new(Agent {
         node: node.name.clone(),
         inbounds: node.inbounds.clone(),
-        xray: Xray::new(&cfg.xray_api)?,
+        mihomo: Mihomo::new(mihomo)?,
+        base: mihomo.base.clone(),
         cut_off: RwLock::new(state::load(&cfg.state_dir, CUT_OFF_FILE)),
         usage: RwLock::new(state::load(&cfg.state_dir, USAGE_FILE)),
+        meter: Mutex::new(Meter::default()),
         gate: Mutex::new(None),
         cfg,
     });
 
     let listen = agent.cfg.agent_listen.clone();
     tokio::spawn(tick(agent.clone()));
+    tokio::spawn(meter_loop(agent.clone()));
 
     let guarded = Router::new()
         .route("/traffic", get(traffic))
@@ -85,9 +102,9 @@ pub async fn check_bearer(token: &str, req: Request, next: Next) -> Response {
     }
 }
 
-/// Liveness of xray, not of this process.
+/// Liveness of mihomo, not of this process.
 async fn health(State(agent): State<Arc<Agent>>) -> StatusCode {
-    if agent.xray.alive().await {
+    if agent.mihomo.alive().await {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -143,6 +160,71 @@ async fn tick(agent: Arc<Agent>) {
     }
 }
 
+async fn meter_loop(agent: Arc<Agent>) {
+    let mut ticker = tokio::time::interval(METER);
+    loop {
+        ticker.tick().await;
+        if let Err(e) = meter(&agent).await {
+            eprintln!("meter: {e:#}");
+        }
+    }
+}
+
+/// Adds what every open connection moved since the last poll and closes the
+/// ones whose user may no longer be there: a config reload leaves them open.
+async fn meter(agent: &Agent) -> Result<()> {
+    let allowed = allowed(agent).await;
+    let connections = agent.mihomo.connections().await?;
+    let mut stale = Vec::new();
+    {
+        let mut meter = agent.meter.lock().await;
+        let mut open = HashMap::new();
+        for c in connections {
+            let Some(users) = allowed.get(c.metadata.inbound.as_str()) else {
+                continue;
+            };
+            let now = Traffic {
+                up: c.upload,
+                down: c.download,
+            };
+            let before = meter.open.get(&c.id).copied().unwrap_or_default();
+            meter
+                .pending
+                .entry(c.metadata.user.clone())
+                .or_default()
+                .add(now.since(&before));
+            if !users.contains(c.metadata.user.as_str()) {
+                stale.push((c.id.clone(), c.metadata.user));
+            }
+            open.insert(c.id, now);
+        }
+        meter.open = open;
+    }
+    for (id, user) in stale {
+        agent.mihomo.close(&id).await?;
+        eprintln!("{}: closed a connection of {user}", agent.node);
+    }
+    Ok(())
+}
+
+/// Users each of this node's inbounds may carry, by tag.
+async fn allowed(agent: &Agent) -> HashMap<&str, BTreeSet<&str>> {
+    let cut_off = agent.cut_off.read().await;
+    agent
+        .inbounds
+        .iter()
+        .map(|i| {
+            let users = agent
+                .cfg
+                .users_of(&i.group)
+                .filter(|u| !cut_off.contains(&u.name))
+                .map(|u| u.name.as_str())
+                .collect();
+            (i.tag.as_str(), users)
+        })
+        .collect()
+}
+
 async fn collect_debounced(agent: &Agent) {
     let mut last = agent.gate.lock().await;
     if last.is_none_or(|t| t.elapsed() >= DEBOUNCE) {
@@ -153,23 +235,17 @@ async fn collect_debounced(agent: &Agent) {
     }
 }
 
-/// Drains xray's counters into the on-disk running total. The read resets them,
-/// so anything not persisted here is lost for good.
+/// Drains the meter into the on-disk running total.
 async fn collect(agent: &Agent) -> Result<()> {
-    let samples = agent.xray.traffic(true).await?;
+    let pending = std::mem::take(&mut agent.meter.lock().await.pending);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let mut usage = agent.usage.write().await;
-    for (email, direction, value) in samples {
-        if value == 0 {
+    for (user, traffic) in pending {
+        if traffic.total() == 0 {
             continue;
         }
-        usage.seen.insert(email.clone(), now);
-        let entry = usage.users.entry(email).or_default();
-        match direction.as_str() {
-            "uplink" => entry.up += value,
-            "downlink" => entry.down += value,
-            _ => {}
-        }
+        usage.seen.insert(user.clone(), now);
+        usage.users.entry(user).or_default().add(traffic);
     }
     usage.online = usage
         .seen
@@ -181,33 +257,33 @@ async fn collect(agent: &Agent) -> Result<()> {
     state::save(&agent.cfg.state_dir, USAGE_FILE, &*usage)
 }
 
-/// Brings every inbound to its group's users; anyone else in it is removed.
+/// Pushes the base config with every inbound's allowed users, unless mihomo
+/// already runs exactly that.
 async fn sync(agent: &Agent) -> Result<()> {
-    let cut_off = agent.cut_off.read().await.clone();
-    for inbound in &agent.inbounds {
-        let desired: Vec<_> = agent
-            .cfg
-            .users_of(&inbound.group)
-            .filter(|u| !cut_off.contains(&u.name))
-            .collect();
-        let actual = agent.xray.users(&inbound.tag).await?;
-
-        let flow = inbound.link.params.get("flow").cloned().unwrap_or_default();
-        for user in desired.iter().filter(|u| !actual.contains(&u.name)) {
-            let credential = Credential::of(&inbound.link.scheme, &user.uuid, &flow)?;
-            agent
-                .xray
-                .add_user(&inbound.tag, &user.name, credential)
-                .await?;
-            eprintln!("{}: + {} ({})", agent.node, user.name, inbound.tag);
-        }
-        for email in actual
-            .iter()
-            .filter(|e| !desired.iter().any(|u| &u.name == *e))
-        {
-            agent.xray.remove_user(&inbound.tag, email).await?;
-            eprintln!("{}: - {} ({})", agent.node, email, inbound.tag);
-        }
+    let allowed = allowed(agent).await;
+    let rosters: Vec<_> = agent
+        .inbounds
+        .iter()
+        .map(|i| Roster {
+            tag: &i.tag,
+            scheme: &i.link.scheme,
+            users: agent
+                .cfg
+                .users_of(&i.group)
+                .filter(|u| allowed[i.tag.as_str()].contains(u.name.as_str()))
+                .map(|u| (u.name.as_str(), u.uuid.as_str()))
+                .collect(),
+        })
+        .collect();
+    let (marker, config) = crate::mihomo::render(&agent.base, &rosters)?;
+    if agent.mihomo.runs(&marker).await? {
+        return Ok(());
     }
+    agent.mihomo.apply(&config).await?;
+    let counts: Vec<_> = rosters
+        .iter()
+        .map(|r| format!("{} {}", r.tag, r.users.len()))
+        .collect();
+    eprintln!("{}: applied {marker} ({})", agent.node, counts.join(", "));
     Ok(())
 }

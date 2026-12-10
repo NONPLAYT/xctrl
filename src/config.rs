@@ -24,7 +24,9 @@ pub struct Config {
     pub agent_listen: String,
     pub admin_listen: String,
     pub controller_api: String,
-    pub xray_api: String,
+    /// The local mihomo, set only on a node.
+    #[serde(default)]
+    pub mihomo: Option<Mihomo>,
     /// Where the agent API hangs off a node's public vhost.
     pub api_path: String,
     pub quota: Quota,
@@ -35,12 +37,24 @@ pub struct Config {
     pub fingerprints: BTreeMap<String, String>,
     #[serde(default)]
     pub clash: Option<ClashProfile>,
+    /// Extra subscription response headers per app, as `detect::app` names it.
+    #[serde(default)]
+    pub app_headers: BTreeMap<String, BTreeMap<String, String>>,
     pub groups: Vec<Group>,
     pub nodes: Vec<Node>,
     pub users: Vec<User>,
     /// When the config was rendered; stamps `LastUpdated` on routing profiles.
     #[serde(skip)]
     pub rendered_at: i64,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Mihomo {
+    /// The external controller, `host:port`.
+    pub api: String,
+    pub secret: String,
+    /// The whole config minus users; each listener is named after its inbound tag.
+    pub base: Value,
 }
 
 /// Routing profiles in the Happ/Incy schema, one per client.
@@ -90,7 +104,7 @@ pub struct Node {
     pub inbounds: Vec<Inbound>,
 }
 
-/// One xray inbound, dedicated to exactly one group.
+/// One mihomo listener, dedicated to exactly one group.
 #[derive(Clone, Deserialize)]
 pub struct Inbound {
     pub group: String,

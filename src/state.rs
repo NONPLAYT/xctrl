@@ -17,7 +17,7 @@ impl Traffic {
         self.up + self.down
     }
 
-    fn since(&self, previous: &Traffic) -> Traffic {
+    pub fn since(&self, previous: &Traffic) -> Traffic {
         Traffic {
             up: self.up.saturating_sub(previous.up),
             down: self.down.saturating_sub(previous.down),
@@ -30,7 +30,7 @@ impl Traffic {
     }
 }
 
-/// One node's lifetime counters, kept by its agent across xray restarts.
+/// One node's lifetime counters, kept by its agent across mihomo restarts.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
     pub users: BTreeMap<String, Traffic>,

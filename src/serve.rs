@@ -75,7 +75,6 @@ async fn admin(app: Arc<App>) {
     let router = Router::new()
         .route("/ledger", get(ledger))
         .route("/history", get(history))
-        .route("/fetches", get(fetches))
         .route("/status", get(status))
         .route("/block", post(block))
         .route("/unblock", post(unblock))
@@ -114,10 +113,6 @@ async fn ledger(State(app): State<Arc<App>>) -> Response {
 
 async fn history(State(app): State<Arc<App>>) -> Response {
     Json(&*app.ctl.history.read().await).into_response()
-}
-
-async fn fetches(State(app): State<Arc<App>>) -> Response {
-    Json(&*app.ctl.fetches.read().await).into_response()
 }
 
 async fn status(State(app): State<Arc<App>>) -> Response {
@@ -180,7 +175,6 @@ async fn subscription(
     };
 
     let ua = header_str(&headers, "user-agent");
-    let ip = client_ip(&headers);
     let platform = detect::platform(ua, header_str(&headers, "x-device-os")).unwrap_or_default();
     let pinned = query.format.as_deref().and_then(Format::parse);
     let browser = pinned.is_none()
@@ -203,18 +197,10 @@ async fn subscription(
     let sub_url = format!("https://{}/{token}", cfg.sub_domain);
 
     if browser {
-        app.ctl.record_fetch(&user.name, &ip, ua, "dashboard").await;
         return dashboard(&app, user, &sub_url, &endpoints, cut_off).await;
     }
 
-    eprintln!(
-        "sub {} -> {} (ip: {ip}, ua: {ua})",
-        user.name,
-        format.as_str()
-    );
-    app.ctl
-        .record_fetch(&user.name, &ip, ua, format.as_str())
-        .await;
+    eprintln!("sub {} -> {} (ua: {ua})", user.name, format.as_str());
 
     let rendered = subgen::render(cfg, format, &endpoints);
     let spent = app.ctl.spent_by(&user.name).await;
@@ -237,6 +223,13 @@ async fn subscription(
             ),
         ),
         (
+            HeaderName::from_static("subscription-refill-date"),
+            cfg.quota
+                .next_reset(chrono::Utc::now())
+                .timestamp()
+                .to_string(),
+        ),
+        (
             HeaderName::from_static("profile-update-interval"),
             UPDATE_INTERVAL_H.to_string(),
         ),
@@ -251,6 +244,10 @@ async fn subscription(
             format!("incy://autorouting/onadd/{sub_url}/routing"),
         ));
     }
+    let extra = cfg.app_headers.get(&app_name).into_iter().flatten();
+    out.extend(extra.filter_map(|(name, value)| {
+        Some((HeaderName::try_from(name.as_str()).ok()?, value.clone()))
+    }));
     let mut response = rendered.body.into_response();
     for (name, value) in out {
         if let Ok(value) = value.parse() {
@@ -271,18 +268,6 @@ async fn incy_routing(State(app): State<Arc<App>>, Path(token): Path<String>) ->
             .into_response(),
         _ => StatusCode::IM_A_TEAPOT.into_response(),
     }
-}
-
-/// The subscriber's address as nginx saw it: `X-Real-IP`, else the last `X-Forwarded-For` hop.
-fn client_ip(headers: &HeaderMap) -> String {
-    let last_hop = header_str(headers, "x-forwarded-for").rsplit(',').next();
-    [Some(header_str(headers, "x-real-ip")), last_hop]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .unwrap_or("-")
-        .to_string()
 }
 
 fn profile_title(cfg: &Config, user: &User, cut_off: bool) -> String {
@@ -371,26 +356,6 @@ async fn resolver(app: Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
-        pairs
-            .iter()
-            .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
-            .collect()
-    }
-
-    #[test]
-    fn client_ip_trusts_nginx_not_the_client() {
-        let h = headers(&[
-            ("x-real-ip", "192.0.2.10"),
-            ("x-forwarded-for", "203.0.113.1, 192.0.2.10"),
-        ]);
-        assert_eq!(client_ip(&h), "192.0.2.10");
-        // The client can put anything in front; nginx appends the real peer.
-        let h = headers(&[("x-forwarded-for", "203.0.113.1, 192.0.2.11")]);
-        assert_eq!(client_ip(&h), "192.0.2.11");
-        assert_eq!(client_ip(&HeaderMap::new()), "-");
-    }
 
     #[test]
     fn title_substitutes_the_username_and_marks_a_cut_off_user() {

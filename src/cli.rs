@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::config::Config;
 use crate::remote;
 use crate::state::{Ledger, Traffic, Usage};
-use crate::stats::{self, Fetches, History, UserFetches};
+use crate::stats::{self, History};
 use crate::subgen;
 
 /// Formats a byte count the way a person reads it.
@@ -213,8 +213,7 @@ pub async fn stats(cfg: &Config, user: Option<&str>, days: usize, hours: usize) 
             let u = cfg
                 .user(name)
                 .with_context(|| format!("no such user: {name}"))?;
-            let fetches: Fetches = fetch_json(cfg, "/fetches").await?;
-            user_stats(cfg, &snap, &history, &fetches, &u.name, days, hours);
+            user_stats(cfg, &snap, &history, &u.name, days, hours);
             Ok(())
         }
     }
@@ -334,7 +333,6 @@ fn user_stats(
     cfg: &Config,
     snap: &Snapshot,
     history: &History,
-    fetches: &Fetches,
     user: &str,
     days: usize,
     hours: usize,
@@ -387,88 +385,4 @@ fn user_stats(
     } else {
         println!("no traffic in the last {hours}h");
     }
-
-    println!();
-    match fetches.users.get(user) {
-        Some(f) => client_table(cfg, f),
-        None => println!("subscription never fetched"),
-    }
-}
-
-fn client_table(cfg: &Config, f: &UserFetches) {
-    println!(
-        "subscription: {} fetches from {} addresses",
-        f.total,
-        f.distinct_ips()
-    );
-    let mut rows = vec![
-        ["last", "first", "count", "ip", "format", "client"]
-            .map(String::from)
-            .to_vec(),
-    ];
-    for c in &f.clients {
-        rows.push(vec![
-            cfg.quota.render_short(c.last),
-            cfg.quota.render_short(c.first),
-            c.count.to_string(),
-            c.ip.clone(),
-            c.format.clone(),
-            c.ua.clone(),
-        ]);
-    }
-    table(&rows);
-}
-
-pub async fn subs(cfg: &Config, user: Option<&str>) -> Result<()> {
-    let fetches: Fetches = fetch_json(cfg, "/fetches").await?;
-    if let Some(name) = user {
-        let u = cfg
-            .user(name)
-            .with_context(|| format!("no such user: {name}"))?;
-        match fetches.users.get(&u.name) {
-            Some(f) => client_table(cfg, f),
-            None => println!("{name}: subscription never fetched"),
-        }
-        return Ok(());
-    }
-
-    let mut rows = vec![
-        [
-            "user",
-            "fetches",
-            "ips",
-            "clients",
-            "last fetch",
-            "last ip",
-            "last client",
-        ]
-        .map(String::from)
-        .to_vec(),
-    ];
-    for u in &cfg.users {
-        let Some(f) = fetches.users.get(&u.name) else {
-            rows.push(vec![
-                u.name.clone(),
-                "0".into(),
-                "-".into(),
-                "-".into(),
-                "never".into(),
-            ]);
-            continue;
-        };
-        let last = f.last();
-        rows.push(vec![
-            u.name.clone(),
-            f.total.to_string(),
-            f.distinct_ips().to_string(),
-            f.clients.len().to_string(),
-            last.map(|c| cfg.quota.render_short(c.last))
-                .unwrap_or_else(|| "-".into()),
-            last.map(|c| c.ip.clone()).unwrap_or_default(),
-            last.map(|c| c.ua.clone()).unwrap_or_default(),
-        ]);
-    }
-    table(&rows);
-    println!("\ntimes in UTC{:+}", cfg.quota.reset_utc_offset_hours);
-    Ok(())
 }

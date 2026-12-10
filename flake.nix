@@ -1,5 +1,5 @@
 {
-  description = "xray control plane: node agent, quota controller and subscription server";
+  description = "mihomo control plane: node agent, quota controller and subscription server";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -15,9 +15,8 @@
           version = "0.1.0";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = [ pkgs.protobuf ];
           meta = {
-            description = "Xray control plane driven by a NixOS flake";
+            description = "mihomo control plane driven by a NixOS flake";
             homepage = "https://github.com/NONPLAYT/xctrl";
             license = pkgs.lib.licenses.mit;
             mainProgram = "xctrl";
@@ -28,7 +27,7 @@
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer protobuf ];
+          packages = with pkgs; [ cargo rustc rustfmt clippy rust-analyzer ];
         };
       });
     };

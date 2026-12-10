@@ -1,4 +1,4 @@
-//! Traffic history and subscription fetches for `xctrl stats`. Nothing here
+//! Traffic history for `xctrl stats`. Nothing here
 //! feeds a decision: quotas run on the ledger alone.
 
 use std::collections::BTreeMap;
@@ -10,15 +10,10 @@ use crate::config::Quota;
 use crate::state::Traffic;
 
 pub const HISTORY_FILE: &str = "history.json";
-pub const FETCHES_FILE: &str = "fetches.json";
 
 const HOUR: i64 = 3600;
 pub const HOURLY_KEEP: Duration = Duration::days(14);
 const DAILY_KEEP: Duration = Duration::days(400);
-/// Distinct (address, client) pairs remembered per user.
-const MAX_CLIENTS: usize = 32;
-/// User-Agents are attacker-controlled; keep the file bounded.
-const MAX_UA: usize = 200;
 
 /// Traffic within one time slot, per user and per node.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -114,72 +109,6 @@ impl History {
                 .merge(bucket);
         }
         out
-    }
-}
-
-/// One address/client pair a subscription was fetched by.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Seen {
-    pub ip: String,
-    pub ua: String,
-    /// What was served the last time: a format name or `dashboard`.
-    pub format: String,
-    pub first: DateTime<Utc>,
-    pub last: DateTime<Utc>,
-    pub count: u64,
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct UserFetches {
-    pub total: u64,
-    /// Most recently seen first.
-    #[serde(default)]
-    pub clients: Vec<Seen>,
-}
-
-impl UserFetches {
-    pub fn last(&self) -> Option<&Seen> {
-        self.clients.first()
-    }
-
-    pub fn distinct_ips(&self) -> usize {
-        let mut ips: Vec<&str> = self.clients.iter().map(|c| c.ip.as_str()).collect();
-        ips.sort_unstable();
-        ips.dedup();
-        ips.len()
-    }
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct Fetches {
-    #[serde(default)]
-    pub users: BTreeMap<String, UserFetches>,
-}
-
-impl Fetches {
-    pub fn record(&mut self, user: &str, ip: &str, ua: &str, format: &str, now: DateTime<Utc>) {
-        let ua: String = ua.chars().take(MAX_UA).collect();
-        let entry = self.users.entry(user.to_string()).or_default();
-        entry.total += 1;
-        let seen = match entry.clients.iter().position(|c| c.ip == ip && c.ua == ua) {
-            Some(i) => {
-                let mut seen = entry.clients.remove(i);
-                seen.last = now;
-                seen.count += 1;
-                seen.format = format.to_string();
-                seen
-            }
-            None => Seen {
-                ip: ip.to_string(),
-                ua,
-                format: format.to_string(),
-                first: now,
-                last: now,
-                count: 1,
-            },
-        };
-        entry.clients.insert(0, seen);
-        entry.clients.truncate(MAX_CLIENTS);
     }
 }
 
@@ -291,62 +220,5 @@ mod tests {
         assert_eq!(back.daily.len(), 1);
         assert_eq!(back.hourly.len(), 1);
         assert_eq!(back.days(&quota()).len(), 2);
-    }
-
-    #[test]
-    fn fetches_group_by_address_and_client() {
-        let mut f = Fetches::default();
-        let t0 = utc("2026-03-01T00:00:00Z");
-        f.record("me", "192.0.2.1", "Happ/1.0", "happ", t0);
-        f.record(
-            "me",
-            "192.0.2.1",
-            "Happ/1.0",
-            "happ",
-            t0 + Duration::hours(1),
-        );
-        f.record(
-            "me",
-            "198.51.100.7",
-            "mihomo/1.19",
-            "clash-meta",
-            t0 + Duration::hours(2),
-        );
-        let me = &f.users["me"];
-        assert_eq!(me.total, 3);
-        assert_eq!(me.clients.len(), 2);
-        assert_eq!(me.distinct_ips(), 2);
-        // Most recent first.
-        assert_eq!(me.last().unwrap().ip, "198.51.100.7");
-        let happ = &me.clients[1];
-        assert_eq!(happ.count, 2);
-        assert_eq!(happ.first, t0);
-        assert_eq!(happ.last, t0 + Duration::hours(1));
-    }
-
-    #[test]
-    fn fetches_forget_the_stalest_client_first() {
-        let mut f = Fetches::default();
-        let t0 = utc("2026-03-01T00:00:00Z");
-        for i in 0..MAX_CLIENTS + 5 {
-            f.record(
-                "me",
-                &format!("192.0.2.{i}"),
-                "x",
-                "base64",
-                t0 + Duration::minutes(i as i64),
-            );
-        }
-        let me = &f.users["me"];
-        assert_eq!(me.clients.len(), MAX_CLIENTS);
-        assert_eq!(me.total, (MAX_CLIENTS + 5) as u64);
-        assert!(me.clients.iter().all(|c| c.ip != "192.0.2.0"));
-    }
-
-    #[test]
-    fn user_agents_are_truncated() {
-        let mut f = Fetches::default();
-        f.record("me", "-", &"a".repeat(10_000), "base64", Utc::now());
-        assert_eq!(f.users["me"].clients[0].ua.len(), MAX_UA);
     }
 }
