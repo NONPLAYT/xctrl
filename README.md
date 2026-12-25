@@ -12,7 +12,7 @@ That makes this deliberately unportable: it is built for NixOS and assumes sops-
 |---|---|---|
 | `xctrl agent` | every node | projects the user list onto the local mihomo over its REST API, meters traffic |
 | `xctrl serve` | one host | polls agents, sums traffic fleet-wide, enforces quotas, serves subscriptions |
-| `xctrl ls\|status\|sync\|restart\|block\|unblock\|export\|stats` | anywhere with the token | management over the agents' HTTP API |
+| `xctrl ls\|status\|sync\|restart\|block\|unblock\|reset\|export\|stats` | anywhere with the token | management over the agents' HTTP API |
 
 ## Groups
 
@@ -20,7 +20,7 @@ A group is a tenant: a set of users served by a set of node inbounds. Two groups
 
 ## Quotas
 
-Per-user byte limits, written the way humans write them (`"200G"`), or `"unlimited"` to opt out of the group default. Exhausting the limit removes the user from every inbound until the period rolls over. A user may also carry an `expires` date, after which they are cut off for good — a new period resets traffic, not validity.
+Per-user byte limits, written the way humans write them (`"200G"`), or `"unlimited"` to opt out of the group default. Exhausting the limit removes the user from every inbound until the period rolls over or `xctrl reset <user>` clears their traffic. A user may also carry an `expires` date, after which they are cut off for good — a new period resets traffic, not validity.
 
 The reset boundary is a day of the month (1–31, clamped to the last day of shorter months) at a fixed hour, pinned to a **fixed UTC offset** from the config rather than host local time — nodes in different timezones must agree on the boundary, and a DST shift must not move it.
 

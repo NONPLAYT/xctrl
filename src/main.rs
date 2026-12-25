@@ -50,6 +50,8 @@ enum Cmd {
     Block { user: String },
     /// Restore a blocked user.
     Unblock { user: String },
+    /// Clear a user's traffic, letting them back in if they ran out of it.
+    Reset { user: String },
     /// Print a user's subscription URL and links.
     Export { user: String },
     /// Traffic history: everyone at a glance, or one user hour by hour.
@@ -77,6 +79,7 @@ async fn main() -> Result<()> {
         Cmd::Restart { node } => cli::restart(&cfg, &node).await,
         Cmd::Block { user } => cli::set_blocked(&cfg, &user, true).await,
         Cmd::Unblock { user } => cli::set_blocked(&cfg, &user, false).await,
+        Cmd::Reset { user } => cli::reset(&cfg, &user).await,
         Cmd::Export { user } => cli::export(&cfg, &user).await,
         Cmd::Stats { user, days, hours } => cli::stats(&cfg, user.as_deref(), days, hours).await,
     }

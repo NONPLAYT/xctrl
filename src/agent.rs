@@ -12,11 +12,12 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::config::{Config, Inbound};
-use crate::mihomo::{Mihomo, Roster};
+use crate::mihomo::{Connection, Mihomo, Roster};
 use crate::state::{self, Traffic, Usage};
 
 const COLLECT: Duration = Duration::from_secs(60);
@@ -52,23 +53,74 @@ struct Agent {
 
 #[derive(Default)]
 struct Meter {
-    /// Bytes each open connection had at the last poll, by connection id.
-    open: HashMap<String, Traffic>,
+    /// Bytes each open connection had at the last poll, by connection id;
+    /// `None` until the first poll of an agent without saved state.
+    open: Option<HashMap<String, Traffic>>,
     /// Bytes metered since the last collect, by user.
     pending: BTreeMap<String, Traffic>,
+}
+
+/// `usage.json`. Connections outlive the agent, so the totals are saved with how
+/// far into each one they reach.
+#[derive(Default, Serialize, Deserialize)]
+struct Saved {
+    #[serde(flatten)]
+    usage: Usage,
+    #[serde(default)]
+    open: Option<HashMap<String, Traffic>>,
+}
+
+impl Meter {
+    /// Adds what the connections moved since the last poll and returns the id
+    /// and user of those whose user may no longer be there.
+    fn observe(
+        &mut self,
+        connections: Vec<Connection>,
+        allowed: &HashMap<&str, BTreeSet<&str>>,
+    ) -> Vec<(String, String)> {
+        let previous = self.open.take();
+        let mut open = HashMap::new();
+        let mut stale = Vec::new();
+        for c in connections {
+            let Some(users) = allowed.get(c.metadata.inbound.as_str()) else {
+                continue;
+            };
+            let now = Traffic {
+                up: c.upload,
+                down: c.download,
+            };
+            if let Some(previous) = &previous {
+                let before = previous.get(&c.id).copied().unwrap_or_default();
+                self.pending
+                    .entry(c.metadata.user.clone())
+                    .or_default()
+                    .add(now.since(&before));
+            }
+            if !users.contains(c.metadata.user.as_str()) {
+                stale.push((c.id.clone(), c.metadata.user));
+            }
+            open.insert(c.id, now);
+        }
+        self.open = Some(open);
+        stale
+    }
 }
 
 pub async fn run(cfg: Config) -> Result<()> {
     let node = cfg.local()?;
     let mihomo = cfg.mihomo.as_ref().context("config has no mihomo block")?;
+    let saved: Saved = load_or_default(&cfg, USAGE_FILE);
     let agent = Arc::new(Agent {
         node: node.name.clone(),
         inbounds: node.inbounds.clone(),
         mihomo: Mihomo::new(mihomo)?,
         base: mihomo.base.clone(),
-        cut_off: RwLock::new(state::load(&cfg.state_dir, CUT_OFF_FILE)),
-        usage: RwLock::new(state::load(&cfg.state_dir, USAGE_FILE)),
-        meter: Mutex::new(Meter::default()),
+        cut_off: RwLock::new(load_or_default(&cfg, CUT_OFF_FILE)),
+        usage: RwLock::new(saved.usage),
+        meter: Mutex::new(Meter {
+            open: saved.open,
+            ..Default::default()
+        }),
         gate: Mutex::new(None),
         syncing: Mutex::new(()),
         instance: SystemTime::now()
@@ -98,6 +150,14 @@ pub async fn run(cfg: Config) -> Result<()> {
     eprintln!("agent listening on {listen}");
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+/// The controller restores what these files hold, so a broken one must not keep the node down.
+fn load_or_default<T: serde::de::DeserializeOwned + Default>(cfg: &Config, name: &str) -> T {
+    state::load(&cfg.state_dir, name).unwrap_or_else(|e| {
+        eprintln!("starting without {name}: {e:#}");
+        T::default()
+    })
 }
 
 async fn auth(State(agent): State<Arc<Agent>>, req: Request, next: Next) -> Response {
@@ -208,36 +268,12 @@ async fn meter_loop(agent: Arc<Agent>) {
     }
 }
 
-/// Adds what every open connection moved since the last poll and closes the
-/// ones whose user may no longer be there: a config reload leaves them open.
+/// Polls the open connections and closes the ones whose user may no longer be
+/// there: a config reload leaves them open.
 async fn meter(agent: &Agent) -> Result<()> {
     let allowed = allowed(agent).await;
     let connections = agent.mihomo.connections().await?;
-    let mut stale = Vec::new();
-    {
-        let mut meter = agent.meter.lock().await;
-        let mut open = HashMap::new();
-        for c in connections {
-            let Some(users) = allowed.get(c.metadata.inbound.as_str()) else {
-                continue;
-            };
-            let now = Traffic {
-                up: c.upload,
-                down: c.download,
-            };
-            let before = meter.open.get(&c.id).copied().unwrap_or_default();
-            meter
-                .pending
-                .entry(c.metadata.user.clone())
-                .or_default()
-                .add(now.since(&before));
-            if !users.contains(c.metadata.user.as_str()) {
-                stale.push((c.id.clone(), c.metadata.user));
-            }
-            open.insert(c.id, now);
-        }
-        meter.open = open;
-    }
+    let stale = agent.meter.lock().await.observe(connections, &allowed);
     for (id, user) in stale {
         agent.mihomo.close(&id).await?;
         eprintln!("{}: closed a connection of {user}", agent.node);
@@ -275,9 +311,13 @@ async fn collect_debounced(agent: &Agent) {
 
 /// Drains the meter into the on-disk running total.
 async fn collect(agent: &Agent) -> Result<()> {
-    let pending = std::mem::take(&mut agent.meter.lock().await.pending);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    // Taken first, so concurrent collects save in the order they drained the meter.
     let mut usage = agent.usage.write().await;
+    let (pending, open) = {
+        let mut meter = agent.meter.lock().await;
+        (std::mem::take(&mut meter.pending), meter.open.clone())
+    };
     for (user, traffic) in pending {
         if traffic.total() == 0 {
             continue;
@@ -292,7 +332,11 @@ async fn collect(agent: &Agent) -> Result<()> {
         .map(|(email, _)| email.clone())
         .collect();
     usage.collected_at = now;
-    state::save(&agent.cfg.state_dir, USAGE_FILE, &*usage)
+    let saved = Saved {
+        usage: usage.clone(),
+        open,
+    };
+    state::save(&agent.cfg.state_dir, USAGE_FILE, &saved)
 }
 
 /// Pushes the base config with every inbound's allowed users, unless mihomo
@@ -325,4 +369,74 @@ async fn sync(agent: &Agent) -> Result<()> {
         .collect();
     eprintln!("{}: applied {marker} ({})", agent.node, counts.join(", "));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connection(id: &str, user: &str, down: u64) -> Connection {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "upload": 0, "download": down,
+            "metadata": { "inboundName": "vless-main", "inboundUser": user }
+        }))
+        .unwrap()
+    }
+
+    fn allowed() -> HashMap<&'static str, BTreeSet<&'static str>> {
+        HashMap::from([("vless-main", BTreeSet::from(["me"]))])
+    }
+
+    #[test]
+    fn a_restarted_agent_resumes_open_connections_where_it_left_them() {
+        let mut meter = Meter {
+            open: Some(HashMap::new()),
+            ..Default::default()
+        };
+        meter.observe(vec![connection("a", "me", 1000)], &allowed());
+        assert_eq!(meter.pending["me"].down, 1000);
+
+        let saved = Saved {
+            usage: Usage::default(),
+            open: meter.open,
+        };
+        let saved: Saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut meter = Meter {
+            open: saved.open,
+            ..Default::default()
+        };
+        meter.observe(
+            vec![connection("a", "me", 1200), connection("b", "me", 30)],
+            &allowed(),
+        );
+        assert_eq!(meter.pending["me"].down, 230);
+    }
+
+    #[test]
+    fn state_saved_without_connections_only_pins_them() {
+        let saved: Saved = serde_json::from_str(
+            r#"{"users":{"me":{"up":1,"down":2}},"seen":{"me":5},"online":[],"collected_at":5}"#,
+        )
+        .unwrap();
+        assert_eq!(saved.usage.users["me"].total(), 3);
+        let mut meter = Meter {
+            open: saved.open,
+            ..Default::default()
+        };
+        meter.observe(vec![connection("a", "me", 1000)], &allowed());
+        assert!(meter.pending.is_empty());
+        meter.observe(vec![connection("a", "me", 1005)], &allowed());
+        assert_eq!(meter.pending["me"].down, 5);
+    }
+
+    #[test]
+    fn a_connection_of_a_cut_off_user_is_metered_and_stale() {
+        let mut meter = Meter {
+            open: Some(HashMap::new()),
+            ..Default::default()
+        };
+        let stale = meter.observe(vec![connection("a", "gone", 7)], &allowed());
+        assert_eq!(stale, [("a".to_string(), "gone".to_string())]);
+        assert_eq!(meter.pending["gone"].down, 7);
+    }
 }

@@ -78,6 +78,7 @@ async fn admin(app: Arc<App>) {
         .route("/status", get(status))
         .route("/block", post(block))
         .route("/unblock", post(unblock))
+        .route("/reset", post(reset))
         .route("/sync", post(sync_now))
         .route("/restart", post(restart))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth))
@@ -136,6 +137,13 @@ async fn unblock(State(app): State<Arc<App>>, user: String) -> Response {
 async fn set_blocked(app: &App, user: &str, blocked: bool) -> Response {
     match app.ctl.set_blocked(user.trim(), blocked).await {
         Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    }
+}
+
+async fn reset(State(app): State<Arc<App>>, user: String) -> Response {
+    match app.ctl.reset(user.trim()).await {
+        Ok(done) => Json(done).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
     }
 }

@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Traffic {
     pub up: u64,
     pub down: u64,
@@ -83,13 +84,16 @@ impl Ledger {
     /// Folds one node's cumulative counters into the period totals and returns
     /// the rises. A counter that went down (agent lost state) re-baselines.
     pub fn absorb(&mut self, node: &str, usage: &Usage) -> Vec<(String, Traffic)> {
+        let prefix = format!("{node}/");
+        // On a node polled before, a user without a baseline is new since the last poll.
+        let known = self.baseline.keys().any(|k| k.starts_with(&prefix));
         let mut added = Vec::new();
         for (user, traffic) in &usage.users {
-            let key = format!("{node}/{user}");
-            let Some(previous) = self.baseline.insert(key, *traffic) else {
+            let previous = self.baseline.insert(format!("{prefix}{user}"), *traffic);
+            if previous.is_none() && !known {
                 continue;
-            };
-            let rise = traffic.since(&previous);
+            }
+            let rise = traffic.since(&previous.unwrap_or_default());
             if rise.total() > 0 {
                 self.spent.entry(user.clone()).or_default().add(rise);
                 added.push((user.clone(), rise));
@@ -101,19 +105,33 @@ impl Ledger {
     pub fn spent_by(&self, user: &str) -> Traffic {
         self.spent.get(user).copied().unwrap_or_default()
     }
+
+    /// Starts a user's period over and returns what they had spent. The baseline
+    /// stays, because the nodes keep counting from where they were.
+    pub fn reset(&mut self, user: &str) -> Traffic {
+        self.limited.remove(user);
+        self.spent.remove(user).unwrap_or_default()
+    }
 }
 
-pub fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> T {
-    std::fs::read(dir.join(name))
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_default()
+/// Only a missing file is an empty state: taking an unreadable one for empty
+/// would overwrite it on the next save.
+pub fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T> {
+    let path = dir.join(name);
+    let data = match std::fs::read(&path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    serde_json::from_slice(&data).with_context(|| format!("parse {}", path.display()))
 }
 
 pub fn save<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!("{name}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec(value)?)?;
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
+    file.sync_all()?;
     std::fs::rename(tmp, dir.join(name))?;
     Ok(())
 }
@@ -199,6 +217,55 @@ mod tests {
         ledger.spent.clear();
         ledger.absorb("stockholm", &usage(&[("me", 110, 940)]));
         assert_eq!(ledger.spent_by("me").total(), 50);
+    }
+
+    #[test]
+    fn a_new_user_on_a_known_node_counts_from_the_first_byte() {
+        let mut ledger = Ledger::default();
+        ledger.absorb("stockholm", &usage(&[("me", 40, 60)]));
+        ledger.absorb("stockholm", &usage(&[("me", 40, 60), ("buddy", 3, 4)]));
+        assert_eq!(ledger.spent_by("buddy").total(), 7);
+        assert_eq!(ledger.spent_by("me").total(), 0);
+    }
+
+    #[test]
+    fn a_reset_clears_one_user_and_only_their_quota_cut_off() {
+        let mut ledger = Ledger::default();
+        ledger.absorb("stockholm", &usage(&[("me", 0, 0), ("buddy", 0, 0)]));
+        ledger.absorb("stockholm", &usage(&[("me", 10, 90), ("buddy", 1, 1)]));
+        for set in [
+            &mut ledger.limited,
+            &mut ledger.blocked,
+            &mut ledger.expired,
+        ] {
+            set.insert("me".into());
+        }
+
+        assert_eq!(ledger.reset("me"), Traffic { up: 10, down: 90 });
+        assert!(!ledger.limited.contains("me"));
+        assert!(ledger.blocked.contains("me") && ledger.expired.contains("me"));
+        assert_eq!(ledger.spent_by("buddy").total(), 2);
+
+        // The node's history from before the reset is not charged again.
+        ledger.absorb("stockholm", &usage(&[("me", 11, 92), ("buddy", 1, 1)]));
+        assert_eq!(ledger.spent_by("me").total(), 3);
+    }
+
+    #[test]
+    fn only_a_missing_state_file_loads_as_empty() {
+        let dir = std::env::temp_dir().join(format!("xctrl-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(load::<Ledger>(&dir, "ledger.json").is_ok());
+
+        let mut ledger = Ledger::default();
+        ledger.blocked.insert("me".into());
+        save(&dir, "ledger.json", &ledger).unwrap();
+        let back: Ledger = load(&dir, "ledger.json").unwrap();
+        assert!(back.blocked.contains("me"));
+
+        std::fs::write(dir.join("ledger.json"), b"{\"blocked\":[").unwrap();
+        assert!(load::<Ledger>(&dir, "ledger.json").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

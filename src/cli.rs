@@ -6,6 +6,7 @@ use reqwest::Method;
 use serde::Deserialize;
 
 use crate::config::Config;
+use crate::controller::Reset;
 use crate::remote;
 use crate::state::{Ledger, Traffic, Usage};
 use crate::stats::{self, History};
@@ -170,6 +171,19 @@ pub async fn set_blocked(cfg: &Config, user: &str, blocked: bool) -> Result<()> 
     let path = if blocked { "/block" } else { "/unblock" };
     call(cfg, Method::POST, path, Some(user.to_string())).await?;
     println!("{user}: {}", if blocked { "blocked" } else { "unblocked" });
+    Ok(())
+}
+
+pub async fn reset(cfg: &Config, user: &str) -> Result<()> {
+    let body = call(cfg, Method::POST, "/reset", Some(user.to_string())).await?;
+    let done: Reset = serde_json::from_str(&body).context("parsing the reset result")?;
+    println!("{user}: cleared {}", human(done.cleared.total()));
+    if done.blocked {
+        println!("still blocked by hand, see `xctrl unblock {user}`");
+    }
+    if done.expired {
+        println!("still cut off, the account has expired");
+    }
     Ok(())
 }
 
