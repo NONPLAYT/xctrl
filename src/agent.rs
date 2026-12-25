@@ -13,13 +13,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use tokio::sync::{Mutex, RwLock};
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::config::{Config, Inbound};
 use crate::mihomo::{Mihomo, Roster};
 use crate::state::{self, Traffic, Usage};
 
-const TICK: Duration = Duration::from_secs(60);
+const COLLECT: Duration = Duration::from_secs(60);
+/// A restarted mihomo has no users until the next sync, so this bounds the outage.
+const SYNC: Duration = Duration::from_secs(2);
 /// mihomo only reports open connections, so whatever a connection moves
 /// between its last poll and its close is never counted.
 const METER: Duration = Duration::from_secs(1);
@@ -29,6 +31,8 @@ const DEBOUNCE: Duration = Duration::from_secs(3);
 const ONLINE_TTL: u64 = 180;
 const CUT_OFF_FILE: &str = "cutoff.json";
 const USAGE_FILE: &str = "usage.json";
+/// Writing this asks systemd (a path unit in the flake) to restart mihomo and the agent.
+const RESTART_FILE: &str = "restart";
 
 struct Agent {
     cfg: Config,
@@ -40,6 +44,10 @@ struct Agent {
     usage: RwLock<Usage>,
     meter: Mutex<Meter>,
     gate: Mutex<Option<Instant>>,
+    /// Serialises syncs, so one that read an older cut-off set cannot apply last.
+    syncing: Mutex<()>,
+    /// Differs between runs of the agent; how the controller sees a restart happen.
+    instance: String,
 }
 
 #[derive(Default)]
@@ -62,17 +70,24 @@ pub async fn run(cfg: Config) -> Result<()> {
         usage: RwLock::new(state::load(&cfg.state_dir, USAGE_FILE)),
         meter: Mutex::new(Meter::default()),
         gate: Mutex::new(None),
+        syncing: Mutex::new(()),
+        instance: SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_nanos()
+            .to_string(),
         cfg,
     });
 
     let listen = agent.cfg.agent_listen.clone();
-    tokio::spawn(tick(agent.clone()));
+    tokio::spawn(sync_loop(agent.clone()));
+    tokio::spawn(collect_loop(agent.clone()));
     tokio::spawn(meter_loop(agent.clone()));
 
     let guarded = Router::new()
         .route("/traffic", get(traffic))
         .route("/sync", post(force_sync))
         .route("/cutoff", post(set_cut_off))
+        .route("/restart", post(restart))
         .route_layer(middleware::from_fn_with_state(agent.clone(), auth));
     let router = Router::new()
         .route("/health", get(health))
@@ -102,12 +117,27 @@ pub async fn check_bearer(token: &str, req: Request, next: Next) -> Response {
     }
 }
 
-/// Liveness of mihomo, not of this process.
-async fn health(State(agent): State<Arc<Agent>>) -> StatusCode {
-    if agent.mihomo.alive().await {
+/// The status is the liveness of mihomo, the body names this run of the agent.
+async fn health(State(agent): State<Arc<Agent>>) -> Response {
+    let status = if agent.mihomo.alive().await {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, agent.instance.clone()).into_response()
+}
+
+/// Asks for a restart of mihomo and this agent; the answer leaves before it happens.
+async fn restart(State(agent): State<Arc<Agent>>) -> Response {
+    if let Err(e) = collect(&agent).await {
+        eprintln!("collect before restart: {e:#}");
+    }
+    match std::fs::write(agent.cfg.state_dir.join(RESTART_FILE), &agent.instance) {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => {
+            eprintln!("request restart: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
     }
 }
 
@@ -149,13 +179,21 @@ fn report(result: Result<()>) -> Response {
     }
 }
 
-async fn tick(agent: Arc<Agent>) {
-    let mut ticker = tokio::time::interval(TICK);
+async fn sync_loop(agent: Arc<Agent>) {
+    let mut ticker = tokio::time::interval(SYNC);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
         if let Err(e) = sync(&agent).await {
             eprintln!("sync: {e:#}");
         }
+    }
+}
+
+async fn collect_loop(agent: Arc<Agent>) {
+    let mut ticker = tokio::time::interval(COLLECT);
+    loop {
+        ticker.tick().await;
         collect_debounced(&agent).await;
     }
 }
@@ -260,6 +298,7 @@ async fn collect(agent: &Agent) -> Result<()> {
 /// Pushes the base config with every inbound's allowed users, unless mihomo
 /// already runs exactly that.
 async fn sync(agent: &Agent) -> Result<()> {
+    let _syncing = agent.syncing.lock().await;
     let allowed = allowed(agent).await;
     let rosters: Vec<_> = agent
         .inbounds

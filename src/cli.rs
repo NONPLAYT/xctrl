@@ -11,6 +11,9 @@ use crate::state::{Ledger, Traffic, Usage};
 use crate::stats::{self, History};
 use crate::subgen;
 
+/// Longer than the controller waits for a node to come back from a restart.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// Formats a byte count the way a person reads it.
 pub fn human(bytes: u64) -> String {
     const UNITS: [(&str, u64); 4] = [
@@ -39,10 +42,19 @@ struct NodeStatus {
     up: bool,
 }
 
+#[derive(Deserialize)]
+struct Restarted {
+    node: String,
+    error: Option<String>,
+}
+
 async fn call(cfg: &Config, method: Method, path: &str, body: Option<String>) -> Result<String> {
     let url = format!("{}{path}", cfg.controller_api.trim_end_matches('/'));
     let client = remote::client()?;
-    let mut req = client.request(method, &url).bearer_auth(&cfg.token);
+    let mut req = client
+        .request(method, &url)
+        .timeout(CALL_TIMEOUT)
+        .bearer_auth(&cfg.token);
     if let Some(b) = body {
         req = req.body(b);
     }
@@ -140,6 +152,17 @@ pub async fn status(cfg: &Config) -> Result<()> {
 pub async fn sync(cfg: &Config) -> Result<()> {
     call(cfg, Method::POST, "/sync", None).await?;
     println!("ok");
+    Ok(())
+}
+
+pub async fn restart(cfg: &Config, node: &str) -> Result<()> {
+    let body = call(cfg, Method::POST, "/restart", Some(node.to_string())).await?;
+    let nodes: Vec<Restarted> = serde_json::from_str(&body).context("parsing restart results")?;
+    for n in &nodes {
+        println!("{:<12} {}", n.node, n.error.as_deref().unwrap_or("ok"));
+    }
+    let failed = nodes.iter().filter(|n| n.error.is_some()).count();
+    ensure!(failed == 0, "{failed} of {} nodes failed", nodes.len());
     Ok(())
 }
 

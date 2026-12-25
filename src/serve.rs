@@ -79,6 +79,7 @@ async fn admin(app: Arc<App>) {
         .route("/block", post(block))
         .route("/unblock", post(unblock))
         .route("/sync", post(sync_now))
+        .route("/restart", post(restart))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth))
         .with_state(app);
     let served = async {
@@ -141,12 +142,46 @@ async fn set_blocked(app: &App, user: &str, blocked: bool) -> Response {
 
 async fn sync_now(State(app): State<Arc<App>>) -> Response {
     match app.ctl.cycle().await {
-        Ok(()) => {
-            app.ctl.push().await;
-            StatusCode::OK.into_response()
-        }
+        Ok(()) => StatusCode::OK.into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
     }
+}
+
+/// Restarts mihomo and the agent on one node or on `all`, at the same time.
+async fn restart(State(app): State<Arc<App>>, target: String) -> Response {
+    let nodes: Vec<_> = app
+        .ctl
+        .cfg
+        .nodes
+        .iter()
+        .filter(|n| target == "all" || n.name == target)
+        .cloned()
+        .collect();
+    if nodes.is_empty() {
+        return (StatusCode::BAD_REQUEST, format!("no such node: {target}")).into_response();
+    }
+    let tasks: Vec<_> = nodes
+        .into_iter()
+        .map(|node| {
+            let app = app.clone();
+            let name = node.name.clone();
+            let task =
+                tokio::spawn(
+                    async move { remote::restart(&app.ctl.client, &app.ctl.cfg, &node).await },
+                );
+            (name, task)
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (node, task) in tasks {
+        let error = match task.await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("{e:#}")),
+            Err(e) => Some(e.to_string()),
+        };
+        out.push(json!({ "node": node, "error": error }));
+    }
+    Json(out).into_response()
 }
 
 /// `?format=` pins the output for clients that do not identify themselves.

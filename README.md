@@ -12,7 +12,7 @@ That makes this deliberately unportable: it is built for NixOS and assumes sops-
 |---|---|---|
 | `xctrl agent` | every node | projects the user list onto the local mihomo over its REST API, meters traffic |
 | `xctrl serve` | one host | polls agents, sums traffic fleet-wide, enforces quotas, serves subscriptions |
-| `xctrl ls\|status\|sync\|block\|unblock\|export\|stats` | anywhere with the token | management over the agents' HTTP API |
+| `xctrl ls\|status\|sync\|restart\|block\|unblock\|export\|stats` | anywhere with the token | management over the agents' HTTP API |
 
 ## Groups
 

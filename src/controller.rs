@@ -39,10 +39,8 @@ impl Controller {
     /// Collect, roll the period over if due, enforce, push.
     pub async fn cycle(&self) -> Result<()> {
         self.collect().await;
-        let changed = self.settle().await?;
-        if changed {
-            self.push().await;
-        }
+        self.settle().await?;
+        self.push().await;
         Ok(())
     }
 
@@ -71,11 +69,10 @@ impl Controller {
         }
     }
 
-    /// Applies the period reset and quota rules; true when the cut-off set changed.
-    async fn settle(&self) -> Result<bool> {
+    /// Applies the period reset and quota rules.
+    async fn settle(&self) -> Result<()> {
         let now = Utc::now();
         let mut ledger = self.ledger.write().await;
-        let before = ledger.cut_off();
 
         if ledger.reset_at.is_none() {
             // First run adopts the current period rather than wiping counters.
@@ -118,11 +115,10 @@ impl Controller {
         }
 
         ledger.updated_at = Some(now);
-        state::save(&self.cfg.state_dir, LEDGER_FILE, &*ledger)?;
-        Ok(ledger.cut_off() != before)
+        state::save(&self.cfg.state_dir, LEDGER_FILE, &*ledger)
     }
 
-    /// Pushes the whole cut-off set, so a node that missed one converges next cycle.
+    /// Pushes the whole cut-off set every cycle, so a node that missed one converges.
     pub async fn push(&self) {
         let cut_off = self.ledger.read().await.cut_off();
         for node in &self.cfg.nodes {

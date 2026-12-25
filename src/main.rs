@@ -44,6 +44,8 @@ enum Cmd {
     Status,
     /// Run a poll and push cycle now.
     Sync,
+    /// Restart mihomo and the agent on one node, or on `all`.
+    Restart { node: String },
     /// Cut a user off across all nodes.
     Block { user: String },
     /// Restore a blocked user.
@@ -72,6 +74,7 @@ async fn main() -> Result<()> {
         Cmd::Ls => cli::ls(&cfg).await,
         Cmd::Status => cli::status(&cfg).await,
         Cmd::Sync => cli::sync(&cfg).await,
+        Cmd::Restart { node } => cli::restart(&cfg, &node).await,
         Cmd::Block { user } => cli::set_blocked(&cfg, &user, true).await,
         Cmd::Unblock { user } => cli::set_blocked(&cfg, &user, false).await,
         Cmd::Export { user } => cli::export(&cfg, &user).await,
